@@ -1,0 +1,44 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface Task {
+  id: number;
+  title: string;
+  estimateMinutes: number;
+  status: "planned" | "running" | "done";
+  workedSeconds: number;
+}
+export interface Running {
+  sessionId: number;
+  taskId: number;
+  title: string;
+  sessionSeconds: number;
+  workedSeconds: number;
+}
+export interface View {
+  tasks: Task[];
+  running: Running | null;
+}
+export interface Problem {
+  field: "title" | "time" | "save";
+  message: string;
+}
+
+export const getView = () => invoke<View>("view");
+
+export function minutesText(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return [h ? `${h}시간` : "", m || !h ? `${m}분` : ""].filter(Boolean).join(" ");
+}
+
+export function clockText(seconds: number): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(seconds / 3600);
+  return `${h ? `${h}:` : ""}${two(Math.floor(seconds / 60) % 60)}:${two(seconds % 60)}`;
+}
+
+export function showProblem(problem: Partial<Problem> | string | null): void {
+  const box = document.querySelector<HTMLElement>("#problem")!;
+  box.hidden = problem === null;
+  box.textContent = problem === null ? "" : typeof problem === "string" ? problem : (problem.message ?? String(problem));
+}
