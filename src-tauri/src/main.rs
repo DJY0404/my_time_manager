@@ -2,6 +2,7 @@
 
 mod alarm;
 mod duration;
+mod order;
 mod store;
 mod win;
 
@@ -14,6 +15,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 const DEFAULT_ALERT_MINUTES: i64 = 30;
+const SNOOZE_SECONDS: i64 = 10 * 60;
 
 struct App {
     store: Mutex<Store>,
@@ -33,8 +35,13 @@ impl App {
 
 #[derive(Serialize)]
 struct View {
+    /// 제안 순서대로: 진행 중, 할 일, 완료
     tasks: Vec<Task>,
     running: Option<Running>,
+    /// 맨 앞에 제안한 일의 이유
+    reason: Option<&'static str>,
+    /// "나중에"를 눌러 다시 묻기를 기다리는 중
+    snoozed: bool,
 }
 
 /// field: 다시 입력받을 칸(title/time). 저장 실패면 save.
@@ -118,13 +125,93 @@ fn show_quietly(app: &AppHandle, label: &str) {
 fn view(state: State<App>) -> Reply<View> {
     let store = state.store();
     let now = now();
-    Ok(View { tasks: store.tasks(&today(), now)?, running: store.running(now)? })
+    let ordered = store.user_ordered(&today())?;
+    let tasks = order::arrange(store.tasks(&today(), now)?, ordered);
+    Ok(View {
+        reason: tasks.iter().find(|t| t.status == "planned").map(|t| order::reason(t, ordered)),
+        running: store.running(now)?,
+        snoozed: snooze_until(&store)?.is_some_and(|at| now < at),
+        tasks,
+    })
+}
+
+fn snooze_until(store: &Store) -> Reply<Option<i64>> {
+    Ok(store.setting("snooze_until")?.and_then(|v| v.parse().ok()))
+}
+
+/// start: 적은 일을 제안 없이 바로 시작한다.
+#[tauri::command]
+fn add_task(app: AppHandle, state: State<App>, title: String, time: String, must: bool, start: bool) -> Reply<()> {
+    let (title, minutes) = check(&title, &time)?;
+    let id = state.store().add(&title, minutes, must, &today())?;
+    if start {
+        return start_task(app.clone(), app.state(), id);
+    }
+    refresh(&app)
 }
 
 #[tauri::command]
-fn add_task(app: AppHandle, state: State<App>, title: String, time: String) -> Reply<()> {
-    let (title, minutes) = check(&title, &time)?;
-    state.store().add(&title, minutes, &today())?;
+fn set_must(app: AppHandle, state: State<App>, id: i64, must: bool) -> Reply<()> {
+    state.store().set_must(id, must)?;
+    refresh(&app)
+}
+
+#[tauri::command]
+fn postpone_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    state.store().postpone(id)?;
+    refresh(&app)
+}
+
+/// 지금 보이는 순서를 바탕으로 고친 순서를 저장한다.
+fn reorder(app: &AppHandle, change: impl FnOnce(&[Task]) -> Vec<i64>) -> Reply<()> {
+    {
+        let state = app.state::<App>();
+        let mut store = state.store();
+        let day = today();
+        let tasks = order::arrange(store.tasks(&day, now())?, store.user_ordered(&day)?);
+        store.save_order(&change(&tasks), &day)?;
+    }
+    refresh(app)
+}
+
+fn planned_ids(tasks: &[Task]) -> Vec<i64> {
+    tasks.iter().filter(|t| t.status == "planned").map(|t| t.id).collect()
+}
+
+#[tauri::command]
+fn put_first(app: AppHandle, id: i64) -> Reply<()> {
+    reorder(&app, |tasks| {
+        let mut ids = planned_ids(tasks);
+        order::to_front(&mut ids, id);
+        ids
+    })
+}
+
+#[tauri::command]
+fn shortest_first(app: AppHandle) -> Reply<()> {
+    reorder(&app, order::shortest)
+}
+
+/// 끌어서 옮긴 순서. 그사이 목록이 바뀌었으면 빠진 일은 뒤에 붙인다.
+#[tauri::command]
+fn set_order(app: AppHandle, ids: Vec<i64>) -> Reply<()> {
+    reorder(&app, |tasks| {
+        let planned = planned_ids(tasks);
+        let mut result: Vec<i64> = ids.into_iter().filter(|id| planned.contains(id)).collect();
+        result.extend(planned.iter().filter(|id| !result.contains(id)).copied().collect::<Vec<_>>());
+        result
+    })
+}
+
+#[tauri::command]
+fn snooze(app: AppHandle, state: State<App>) -> Reply<()> {
+    state.store().set_setting("snooze_until", &(now() + SNOOZE_SECONDS).to_string())?;
+    refresh(&app)
+}
+
+#[tauri::command]
+fn ask_now(app: AppHandle, state: State<App>) -> Reply<()> {
+    state.store().set_setting("snooze_until", "")?;
     refresh(&app)
 }
 
@@ -143,7 +230,11 @@ fn delete_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
 
 #[tauri::command]
 fn start_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
-    state.store().start(id, now())?;
+    {
+        let mut store = state.store();
+        store.start(id, now())?;
+        store.set_setting("snooze_until", "")?;
+    }
     refresh(&app)?;
     show_quietly(&app, "mini");
     Ok(())
@@ -157,8 +248,18 @@ fn stop_task(app: AppHandle, state: State<App>) -> Reply<()> {
 
 #[tauri::command]
 fn complete_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
-    state.store().complete(id, now())?;
-    refresh(&app)
+    let next = {
+        let mut store = state.store();
+        let was_running = store.running(now())?.is_some_and(|r| r.task_id == id);
+        store.complete(id, now())?;
+        was_running
+    };
+    refresh(&app)?;
+    // 하던 일이 끝났으면 다음 일을 제안하는 창을 띄운다.
+    if next {
+        show_quietly(&app, "main");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -192,6 +293,11 @@ fn tick(app: &AppHandle) -> Reply<()> {
             // 일하는 도중에는 묻지 않고, 그 일이 끝난 뒤 새 날의 입력 창을 띄운다.
             None if store.setting("last_day")?.as_deref() != Some(today().as_str()) => {
                 store.set_setting("last_day", &today())?;
+                Some("main")
+            }
+            // "나중에"를 누른 지 10분이 지나면 다시 묻는다.
+            None if snooze_until(&store)?.is_some_and(|at| now() >= at) => {
+                store.set_setting("snooze_until", "")?;
                 Some("main")
             }
             None => None,
@@ -367,7 +473,8 @@ fn main() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .invoke_handler(tauri::generate_handler![
-            view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini
+            view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
+            set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now
         ])
         .setup(|app| {
             if let Err(e) = setup(app) {

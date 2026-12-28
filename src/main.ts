@@ -1,14 +1,22 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { clockText, getView, minutesText, showProblem, type Problem, type Task } from "./api";
+import { clockText, getView, minutesText, showProblem, type Problem, type Task, type View } from "./api";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const list = $<HTMLUListElement>("#tasks");
 const draft = $<HTMLFormElement>("#draft");
 const draftTitle = $<HTMLInputElement>("#title");
 const draftTime = $<HTMLInputElement>("#time");
+const draftMust = $<HTMLInputElement>("#must");
+const proposal = $("#proposal");
 let editing: number | null = null;
+let dragging = false;
+/** 의견을 받아 순서를 고쳤으면, 다시 확인받는 말로 바꾼다. */
+let changed = false;
+let picking = false;
+/** "너무 많아": 빼자고 물어볼 일의 id. 뒤에서부터 하나씩 묻는다. */
+let dropping: number[] = [];
 
 function button(label: string, action: () => void, name = ""): HTMLButtonElement {
   const b = document.createElement("button");
@@ -19,13 +27,111 @@ function button(label: string, action: () => void, name = ""): HTMLButtonElement
   return b;
 }
 
-async function run(command: string, args = {}): Promise<void> {
+async function run(command: string, args = {}): Promise<boolean> {
   try {
     await invoke(command, args);
     showProblem(null);
+    return true;
   } catch (e) {
     showProblem(e as Problem);
+    return false;
   }
+}
+
+/** 순서를 바꾸는 의견을 반영하고 다시 확인받는다. */
+async function opinion(command: string, args = {}): Promise<void> {
+  picking = false;
+  dropping = [];
+  changed = true;
+  if (!(await run(command, args))) changed = false;
+  await render();
+}
+
+function say(text: string, ...buttons: HTMLButtonElement[]): void {
+  const line = document.createElement("p");
+  line.textContent = text;
+  const row = document.createElement("div");
+  row.className = "buttons";
+  row.append(...buttons);
+  proposal.replaceChildren(line, row);
+}
+
+function paintProposal({ tasks, running, reason, snoozed }: View): void {
+  const planned = tasks.filter((t) => t.status === "planned");
+  const first = planned[0];
+  proposal.hidden = running !== null || (!first && !tasks.length);
+  if (proposal.hidden) return;
+  if (!first) return say("오늘 할 일을 다 끝냈어!");
+  if (snoozed) return say("10분 뒤에 다시 물어볼게.", button("지금 정하기", () => run("ask_now")));
+
+  dropping = dropping.filter((id) => planned.some((t) => t.id === id));
+  const drop = planned.find((t) => t.id === dropping[0]);
+  if (drop) {
+    const next = () => { dropping.shift(); void render(); };
+    return say(
+      `"${drop.title}" 오늘은 뺄까? 지우지 않고 다음 날 가져올지 물어볼게.`,
+      button("뺄게", async () => { changed = true; await run("postpone_task", { id: drop.id }); }, "primary"),
+      button("그대로 둘게", next),
+      button("그만 뺄래", () => { dropping = []; void render(); }),
+    );
+  }
+  if (picking) return say("뭐부터 할래? 목록에서 골라줘.", button("취소", () => { picking = false; void render(); }));
+
+  const optional = planned.filter((t) => !t.mustDo).map((t) => t.id).reverse();
+  say(
+    changed ? `순서를 고쳤어. "${first.title}"부터 시작할까?` : `"${first.title}"부터 하는 게 어때? ${reason}`,
+    button("이대로 시작", async () => { changed = false; await run("start_task", { id: first.id }); }, "primary"),
+    button("다른 거 먼저", () => { picking = true; void render(); }),
+    button("짧은 것부터", () => opinion("shortest_first")),
+    button("너무 많아", () => {
+      dropping = optional;
+      if (optional.length) void render();
+      else showProblem("남은 일이 모두 \"꼭\" 할 일이라 뺄 게 없어.");
+    }),
+    button("나중에", () => run("snooze")),
+  );
+}
+
+const plannedIds = () => [...list.querySelectorAll<HTMLElement>("li.planned, li[data-editing]")].map((r) => Number(r.dataset.id));
+
+/** 끌거나 위아래 화살표로 순서를 옮기는 손잡이 */
+function handle(row: HTMLLIElement, task: Task): HTMLButtonElement {
+  const grip = button("⠿", () => {}, "grip");
+  grip.title = "끌어서 순서 바꾸기";
+  grip.ariaLabel = `${task.title} 순서 바꾸기 (위아래 화살표)`;
+  grip.addEventListener("pointerdown", () => {
+    dragging = true;
+    row.classList.add("dragging");
+    // 줄을 옮기면 손잡이의 포인터 캡처가 풀리므로 창 전체에서 듣는다.
+    const move = (e: PointerEvent) => {
+      const rows = [...list.querySelectorAll<HTMLLIElement>("li.planned")].filter((r) => r !== row);
+      const below = rows.find((r) => { const b = r.getBoundingClientRect(); return e.clientY < b.top + b.height / 2; });
+      if (below) {
+        if (row.nextElementSibling !== below) below.before(row);
+      } else if (rows.length && rows.at(-1)!.nextElementSibling !== row) rows.at(-1)!.after(row);
+    };
+    const drop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", drop);
+      window.removeEventListener("pointercancel", drop);
+      dragging = false;
+      void opinion("set_order", { ids: plannedIds() });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", drop);
+    window.addEventListener("pointercancel", drop);
+  });
+  grip.addEventListener("keydown", async (e) => {
+    const step = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0;
+    const ids = plannedIds();
+    const from = ids.indexOf(task.id);
+    if (!step || from + step < 0 || from + step >= ids.length) return;
+    e.preventDefault();
+    [ids[from], ids[from + step]] = [ids[from + step], ids[from]];
+    await opinion("set_order", { ids });
+    list.querySelector<HTMLElement>(`li[data-id="${task.id}"] .grip`)?.focus();
+  });
+  return grip;
 }
 
 /** 저장하고, 잘못된 칸이 있으면 표시하고 그 칸으로 돌아간다. */
@@ -72,13 +178,19 @@ function editRow(task: Task): HTMLLIElement {
 function taskRow(task: Task): HTMLLIElement {
   const row = document.createElement("li");
   row.className = task.status;
+  row.dataset.id = String(task.id);
   const title = Object.assign(document.createElement("span"), { className: "title", textContent: task.title });
   const time = Object.assign(document.createElement("span"), { className: "worked" });
   time.dataset.task = String(task.id);
+  if (task.status === "planned") row.append(handle(row, task));
   row.append(title, time);
-  if (task.status === "planned") row.append(button(task.workedSeconds ? "이어서" : "시작", () => run("start_task", { id: task.id }), "primary"));
+  if (task.status === "planned") row.append(button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "primary" : ""));
   if (task.status === "running") row.append(button("중단", () => run("stop_task")));
   if (task.status !== "done") {
+    const must = button("꼭", () => run("set_must", { id: task.id, must: !task.mustDo }), task.mustDo ? "must on" : "must");
+    must.title = "오늘 꼭 해야 하는 일";
+    must.ariaPressed = String(task.mustDo);
+    row.append(must);
     row.append(button("완료", () => run("complete_task", { id: task.id })));
     row.append(button("수정", () => { editing = task.id; void render(); }));
   }
@@ -94,15 +206,18 @@ function paintTimes(tasks: Task[]): void {
 }
 
 async function render(): Promise<void> {
+  if (dragging) return;
   try {
-    const { tasks } = await getView();
+    const view = await getView();
+    const { tasks } = view;
+    paintProposal(view);
     // 고치는 중인 줄은 다른 변화가 있어도 적던 내용을 지키기 위해 그대로 둔다.
     const kept = editing === null ? null : list.querySelector<HTMLLIElement>(`li[data-editing="${editing}"]`);
     list.replaceChildren(
       ...tasks.map((t) => {
         if (t.id !== editing) return taskRow(t);
         const row = kept ?? editRow(t);
-        row.dataset.editing = String(t.id);
+        row.dataset.editing = row.dataset.id = String(t.id);
         return row;
       }),
     );
@@ -114,13 +229,17 @@ async function render(): Promise<void> {
   }
 }
 
-draft.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (await submit("add_task", draftTitle, draftTime)) {
+async function add(start: boolean): Promise<void> {
+  if (await submit("add_task", draftTitle, draftTime, { must: draftMust.checked, start })) {
     draft.reset();
     draftTitle.focus();
   }
+}
+draft.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void add(false);
 });
+$("#start-now").addEventListener("click", () => add(true));
 
 void listen("changed", render);
 void listen<string>("problem", (e) => showProblem(e.payload));

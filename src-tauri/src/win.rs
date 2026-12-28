@@ -2,8 +2,8 @@
 
 use tauri::WebviewWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, SetWindowPos, HWND_TOP, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW,
+    IsIconic, MessageBoxW, SetWindowPos, ShowWindow, HWND_TOP, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
 };
 
 /// 입력 포커스를 빼앗지 않고 창을 맨 앞에 띄운다.
@@ -12,6 +12,9 @@ pub fn show_without_focus(window: &WebviewWindow) {
     let level = if window.label() == "main" { HWND_TOP } else { HWND_TOPMOST };
     if let Ok(hwnd) = window.hwnd() {
         unsafe {
+            if IsIconic(hwnd.0 as _) != 0 {
+                ShowWindow(hwnd.0 as _, SW_SHOWNOACTIVATE);
+            }
             SetWindowPos(
                 hwnd.0 as _,
                 level,

@@ -1,6 +1,6 @@
 //! 할 일과 작업 구간의 저장, 상태 전환, 시간 계산. 시각은 모두 UTC 초로 저장한다.
 
-use rusqlite::{params, Connection, OptionalExtension, Result, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Result, Row, Transaction};
 use serde::Serialize;
 use std::path::Path;
 
@@ -16,6 +16,10 @@ pub struct Task {
     pub estimate_minutes: i64,
     pub status: String,
     pub worked_seconds: i64,
+    pub must_do: bool,
+    /// 전에 못 끝내서 오늘로 가져온 일
+    pub carried: bool,
+    pub extended_minutes: i64,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -31,9 +35,36 @@ pub struct Running {
 const WORKED: &str = "(SELECT COALESCE(SUM(MAX(0, COALESCE(s.ended_at, ?1) - s.started_at)), 0) \
                       FROM sessions s WHERE s.task_id = t.id)";
 
+const TASK: &str = "t.id, t.title, t.estimate_minutes, t.status, t.must_do, t.carried, t.extended_minutes";
+
+fn read_task(r: &Row) -> Result<Task> {
+    Ok(Task {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        estimate_minutes: r.get(2)?,
+        status: r.get(3)?,
+        must_do: r.get(4)?,
+        carried: r.get(5)?,
+        extended_minutes: r.get(6)?,
+        worked_seconds: r.get(7)?,
+    })
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let conn = Connection::open(path)?;
+        // 저장 형식을 바꾸기 전에 v1 데이터를 따로 남겨둔다.
+        let is_v1: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'tasks')
+             AND (SELECT user_version FROM pragma_user_version) = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let backup = path.with_file_name("data-v1-backup.db");
+        if is_v1 && !backup.exists() {
+            conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+        }
+        Self::init(conn)
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -56,16 +87,53 @@ impl Store {
              CREATE UNIQUE INDEX IF NOT EXISTS one_open_session ON sessions ((1)) WHERE ended_at IS NULL;
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 2 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE tasks ADD COLUMN must_do INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE tasks ADD COLUMN carried INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE tasks ADD COLUMN extended_minutes INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { conn })
     }
 
-    pub fn add(&self, title: &str, minutes: i64, day: &str) -> Result<()> {
+    pub fn add(&self, title: &str, minutes: i64, must_do: bool, day: &str) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO tasks (title, estimate_minutes, plan_date, sort_order, status)
-             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks), 'planned')",
-            params![title, minutes, day],
+            "INSERT INTO tasks (title, estimate_minutes, must_do, plan_date, sort_order, status)
+             VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks), 'planned')",
+            params![title, minutes, must_do, day],
         )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn set_must(&self, id: i64, must_do: bool) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET must_do = ?2 WHERE id = ?1", params![id, must_do])?;
         Ok(())
+    }
+
+    /// 오늘에서 뺀다. 지우지 않고 다음 날 가져올지 묻는다.
+    pub fn postpone(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET status = 'postponed' WHERE id = ?1 AND status = 'planned'", [id])?;
+        Ok(())
+    }
+
+    /// 내가 정한 순서를 저장한다. 그날은 제안 규칙 대신 이 순서를 쓴다.
+    pub fn save_order(&mut self, ids: &[i64], day: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let base: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), 0) FROM tasks", [], |r| r.get(0))?;
+        for (i, id) in ids.iter().enumerate() {
+            tx.execute("UPDATE tasks SET sort_order = ?2 WHERE id = ?1", params![id, base + 1 + i as i64])?;
+        }
+        put_setting(&tx, "ordered_day", day)?;
+        tx.commit()
+    }
+
+    pub fn user_ordered(&self, day: &str) -> Result<bool> {
+        Ok(self.setting("ordered_day")?.as_deref() == Some(day))
     }
 
     pub fn update(&self, id: i64, title: &str, minutes: i64) -> Result<()> {
@@ -79,19 +147,11 @@ impl Store {
     /// 오늘 목록. 자정을 넘겨 진행 중인 일도 함께 보여준다.
     pub fn tasks(&self, day: &str, now: i64) -> Result<Vec<Task>> {
         let mut query = self.conn.prepare(&format!(
-            "SELECT t.id, t.title, t.estimate_minutes, t.status, {WORKED} FROM tasks t
+            "SELECT {TASK}, {WORKED} FROM tasks t
              WHERE t.status = 'running' OR (t.plan_date = ?2 AND t.status IN ('planned','done'))
              ORDER BY t.sort_order"
         ))?;
-        let rows = query.query_map(params![now, day], |r| {
-            Ok(Task {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                estimate_minutes: r.get(2)?,
-                status: r.get(3)?,
-                worked_seconds: r.get(4)?,
-            })
-        })?;
+        let rows = query.query_map(params![now, day], read_task)?;
         rows.collect()
     }
 
@@ -164,12 +224,7 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            [key, value],
-        )?;
-        Ok(())
+        put_setting(&self.conn, key, value)
     }
 
     /// 이 구간에서 이미 알린 횟수. 앱을 껐다 켜도 같은 알림을 반복하지 않게 저장한다.
@@ -188,6 +243,15 @@ impl Store {
     }
 }
 
+fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
 fn close_open_session(tx: &Transaction, now: i64) -> Result<()> {
     tx.execute("UPDATE tasks SET status = 'planned' WHERE status = 'running'", [])?;
     tx.execute("UPDATE sessions SET ended_at = MAX(started_at, ?1) WHERE ended_at IS NULL", [now])?;
@@ -202,8 +266,8 @@ mod tests {
 
     fn store() -> Store {
         let s = Store::init(Connection::open_in_memory().unwrap()).unwrap();
-        s.add("보고서", 40, DAY).unwrap();
-        s.add("메일", 90, DAY).unwrap();
+        s.add("보고서", 40, false, DAY).unwrap();
+        s.add("메일", 90, false, DAY).unwrap();
         s
     }
 
@@ -227,7 +291,7 @@ mod tests {
         let mut s = store();
         s.start(1, 0).unwrap();
         s.start(2, 60).unwrap();
-        assert_eq!(task(&s, 1, 500), Task { id: 1, title: "보고서".into(), estimate_minutes: 40, status: "planned".into(), worked_seconds: 60 });
+        assert_eq!((task(&s, 1, 500).status.as_str(), task(&s, 1, 500).worked_seconds), ("planned", 60));
         assert_eq!(s.running(500).unwrap().unwrap().task_id, 2);
     }
 
@@ -280,7 +344,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         {
             let mut s = Store::open(&path).unwrap();
-            s.add("보고서", 40, DAY).unwrap();
+            s.add("보고서", 40, false, DAY).unwrap();
             s.start(1, 1000).unwrap();
             s.set_notified(1, 2).unwrap();
         }
@@ -289,6 +353,47 @@ mod tests {
         assert_eq!((s.notified(1).unwrap(), s.notified(2).unwrap()), (2, 0));
         drop(s);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn my_order_is_kept_for_that_day_only_and_new_tasks_go_last() {
+        let mut s = store();
+        s.save_order(&[2, 1], DAY).unwrap();
+        s.add("새 일", 10, false, DAY).unwrap();
+        assert_eq!(s.tasks(DAY, 0).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1, 3]);
+        assert!(s.user_ordered(DAY).unwrap());
+        assert!(!s.user_ordered("2026-12-29").unwrap());
+    }
+
+    #[test]
+    fn postponed_task_leaves_today_but_is_not_deleted() {
+        let s = store();
+        s.postpone(1).unwrap();
+        assert_eq!(s.tasks(DAY, 0).unwrap().len(), 1);
+        let status: String = s.conn.query_row("SELECT status FROM tasks WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "postponed");
+    }
+
+    #[test]
+    fn v1_data_is_backed_up_and_upgraded() {
+        let dir = std::env::temp_dir().join(format!("mtm-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, estimate_minutes INTEGER NOT NULL,
+                     plan_date TEXT NOT NULL, sort_order INTEGER NOT NULL, status TEXT NOT NULL);
+                 INSERT INTO tasks VALUES (1, '어제 적은 일', 40, '2026-12-28', 1, 'planned');",
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(task(&s, 1, 0).title, "어제 적은 일");
+        }
+        assert!(dir.join("data-v1-backup.db").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

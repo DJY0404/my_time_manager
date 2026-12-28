@@ -5,11 +5,14 @@
     <h1>오늘 할 일</h1>
     <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
     <p id="problem" role="alert" hidden></p>
+    <section id="proposal" aria-live="polite" hidden></section>
     <ul id="tasks"></ul>
     <form id="draft" novalidate>
       <input id="title" placeholder="할 일" aria-label="할 일" autocomplete="off" />
       <input id="time" placeholder="40분" aria-label="예상 시간" autocomplete="off" />
+      <label class="must"><input id="must" type="checkbox" />꼭</label>
       <button>추가</button>
+      <button type="button" id="start-now">바로 시작</button>
     </form>
     <p id="total"></p>
     <script type="module" src="/src/main.ts"></script>

@@ -6,6 +6,9 @@ export interface Task {
   estimateMinutes: number;
   status: "planned" | "running" | "done";
   workedSeconds: number;
+  mustDo: boolean;
+  carried: boolean;
+  extendedMinutes: number;
 }
 export interface Running {
   sessionId: number;
@@ -17,6 +20,8 @@ export interface Running {
 export interface View {
   tasks: Task[];
   running: Running | null;
+  reason: string | null;
+  snoozed: boolean;
 }
 export interface Problem {
   field: "title" | "time" | "save";
