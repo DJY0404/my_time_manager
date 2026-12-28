@@ -22,6 +22,8 @@ export interface View {
   running: Running | null;
   reason: string | null;
   snoozed: boolean;
+  leftovers: Task[];
+  askCarry: boolean;
 }
 export interface Problem {
   field: "title" | "time" | "save";

@@ -155,6 +155,32 @@ impl Store {
         rows.collect()
     }
 
+    /// 지난 날짜에 끝내지 못했거나 오늘에서 뺐던 일
+    pub fn leftovers(&self, day: &str, now: i64) -> Result<Vec<Task>> {
+        let mut query = self.conn.prepare(&format!(
+            "SELECT {TASK}, {WORKED} FROM tasks t
+             WHERE t.plan_date < ?2 AND t.status IN ('planned','postponed')
+             ORDER BY t.plan_date, t.sort_order"
+        ))?;
+        let rows = query.query_map(params![now, day], read_task)?;
+        rows.collect()
+    }
+
+    /// 고른 일만 오늘로 가져온다. 고르지 않은 일은 그대로 남아 다음 날 다시 묻는다.
+    pub fn carry(&mut self, ids: &[i64], day: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE tasks SET plan_date = ?2, status = 'planned', carried = 1,
+                     sort_order = (SELECT MAX(sort_order) + 1 FROM tasks)
+                 WHERE id = ?1 AND plan_date < ?2 AND status IN ('planned','postponed')",
+                params![id, day],
+            )?;
+        }
+        put_setting(&tx, "carry_asked_day", day)?;
+        tx.commit()
+    }
+
     pub fn running(&self, now: i64) -> Result<Option<Running>> {
         self.conn
             .query_row(
@@ -372,6 +398,24 @@ mod tests {
         assert_eq!(s.tasks(DAY, 0).unwrap().len(), 1);
         let status: String = s.conn.query_row("SELECT status FROM tasks WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(status, "postponed");
+    }
+
+    #[test]
+    fn only_chosen_leftovers_come_to_today() {
+        let next = "2026-12-29";
+        let mut s = store();
+        s.add("뺀 일", 10, false, DAY).unwrap();
+        s.add("끝낸 일", 10, false, DAY).unwrap();
+        s.postpone(3).unwrap();
+        s.complete(4, 5).unwrap();
+        let ids = |v: Vec<Task>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert!(s.leftovers(DAY, 0).unwrap().is_empty());
+        assert_eq!(ids(s.leftovers(next, 0).unwrap()), [1, 2, 3]);
+        s.carry(&[1, 3, 4], next).unwrap();
+        let today = s.tasks(next, 0).unwrap();
+        assert!(today.iter().all(|t| t.carried && t.status == "planned"));
+        assert_eq!(ids(today), [1, 3]);
+        assert_eq!(ids(s.leftovers("2026-12-30", 0).unwrap()), [2, 1, 3]);
     }
 
     #[test]

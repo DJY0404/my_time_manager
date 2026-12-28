@@ -34,6 +34,7 @@ impl App {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct View {
     /// 제안 순서대로: 진행 중, 할 일, 완료
     tasks: Vec<Task>,
@@ -42,6 +43,9 @@ struct View {
     reason: Option<&'static str>,
     /// "나중에"를 눌러 다시 묻기를 기다리는 중
     snoozed: bool,
+    /// 지난 날에 못 끝낸 일. ask_carry 이면 오늘 아직 묻지 않았다.
+    leftovers: Vec<Task>,
+    ask_carry: bool,
 }
 
 /// field: 다시 입력받을 칸(title/time). 저장 실패면 save.
@@ -130,6 +134,8 @@ fn view(state: State<App>) -> Reply<View> {
     Ok(View {
         reason: tasks.iter().find(|t| t.status == "planned").map(|t| order::reason(t, ordered)),
         running: store.running(now)?,
+        leftovers: store.leftovers(&today(), now)?,
+        ask_carry: store.setting("carry_asked_day")?.as_deref() != Some(today().as_str()),
         snoozed: snooze_until(&store)?.is_some_and(|at| now < at),
         tasks,
     })
@@ -201,6 +207,12 @@ fn set_order(app: AppHandle, ids: Vec<i64>) -> Reply<()> {
         result.extend(planned.iter().filter(|id| !result.contains(id)).copied().collect::<Vec<_>>());
         result
     })
+}
+
+#[tauri::command]
+fn carry_tasks(app: AppHandle, state: State<App>, ids: Vec<i64>) -> Reply<()> {
+    state.store().carry(&ids, &today())?;
+    refresh(&app)
 }
 
 #[tauri::command]
@@ -474,7 +486,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .invoke_handler(tauri::generate_handler![
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
-            set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now
+            set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks
         ])
         .setup(|app| {
             if let Err(e) = setup(app) {

@@ -18,8 +18,12 @@ li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px
 li .title { flex: 1 1 calc(100% - 40px); overflow-wrap: anywhere; }
 li.running .title { font-weight: 600; color: light-dark(#1d4ed8, #8ab4ff); }
 li.done .title { text-decoration: line-through; color: var(--muted); }
-#proposal { position: sticky; top: 0; z-index: 1; margin: 12px 0; padding: 12px; border: 1px solid var(--accent); border-radius: 8px; background: light-dark(#eef4ff, #232b3a); }
-#proposal p { margin: 0 0 8px; overflow-wrap: anywhere; }
+#proposal { position: sticky; top: 0; z-index: 1; }
+#proposal, #carry:not(.closed) { margin: 12px 0; padding: 12px; border: 1px solid var(--accent); border-radius: 8px; background: light-dark(#eef4ff, #232b3a); }
+#proposal p, #carry p { margin: 0 0 8px; overflow-wrap: anywhere; }
+#carry label { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; overflow-wrap: anywhere; }
+#carry label input { flex: none; }
+#carry .buttons { margin-top: 8px; }
 #proposal .buttons { flex-wrap: wrap; }
 #proposal .buttons:empty { display: none; }
 li button { font-size: 13px; padding: 3px 8px; }

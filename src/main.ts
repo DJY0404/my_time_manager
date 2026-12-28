@@ -17,6 +17,9 @@ let changed = false;
 let picking = false;
 /** "너무 많아": 빼자고 물어볼 일의 id. 뒤에서부터 하나씩 묻는다. */
 let dropping: number[] = [];
+let carryOpen = false;
+/** 가져오지 않겠다고 체크를 끈 지난 일 */
+const unchecked = new Set<number>();
 
 function button(label: string, action: () => void, name = ""): HTMLButtonElement {
   const b = document.createElement("button");
@@ -56,10 +59,44 @@ function say(text: string, ...buttons: HTMLButtonElement[]): void {
   proposal.replaceChildren(line, row);
 }
 
-function paintProposal({ tasks, running, reason, snoozed }: View): void {
+/** 지난 일을 오늘로 가져올지 묻는다. 묻는 중이면 true. */
+function paintCarry({ leftovers, askCarry, running }: View): boolean {
+  const box = $("#carry");
+  box.hidden = running !== null || !leftovers.length;
+  if (box.hidden) return false;
+  if (!askCarry && !carryOpen) {
+    box.className = "closed";
+    box.replaceChildren(button(`지난 일 ${leftovers.length}개 보기`, () => { carryOpen = true; void render(); }));
+    return false;
+  }
+  box.className = "";
+  const ask = document.createElement("p");
+  ask.textContent = "전에 못 끝낸 일이 있어. 오늘 할 일로 가져올까?";
+  const rows = leftovers.map((t) => {
+    const label = document.createElement("label");
+    const check = Object.assign(document.createElement("input"), { type: "checkbox", checked: !unchecked.has(t.id) });
+    check.addEventListener("change", () => (check.checked ? unchecked.delete(t.id) : unchecked.add(t.id)));
+    label.append(check, `${t.title} (${minutesText(t.estimateMinutes)})`);
+    return label;
+  });
+  const carry = async (ids: number[]) => {
+    if (await run("carry_tasks", { ids })) carryOpen = false;
+    await render();
+  };
+  const buttons = document.createElement("div");
+  buttons.className = "buttons";
+  buttons.append(
+    button("고른 것 가져오기", () => carry(leftovers.map((t) => t.id).filter((id) => !unchecked.has(id))), "primary"),
+    button("오늘은 안 가져올래", () => carry([])),
+  );
+  box.replaceChildren(ask, ...rows, buttons);
+  return true;
+}
+
+function paintProposal({ tasks, running, reason, snoozed }: View, asking: boolean): void {
   const planned = tasks.filter((t) => t.status === "planned");
   const first = planned[0];
-  proposal.hidden = running !== null || (!first && !tasks.length);
+  proposal.hidden = asking || running !== null || (!first && !tasks.length);
   if (proposal.hidden) return;
   if (!first) return say("오늘 할 일을 다 끝냈어!");
   if (snoozed) return say("10분 뒤에 다시 물어볼게.", button("지금 정하기", () => run("ask_now")));
@@ -210,7 +247,7 @@ async function render(): Promise<void> {
   try {
     const view = await getView();
     const { tasks } = view;
-    paintProposal(view);
+    paintProposal(view, paintCarry(view));
     // 고치는 중인 줄은 다른 변화가 있어도 적던 내용을 지키기 위해 그대로 둔다.
     const kept = editing === null ? null : list.querySelector<HTMLLIElement>(`li[data-editing="${editing}"]`);
     list.replaceChildren(
