@@ -30,6 +30,8 @@ pub struct Running {
     pub title: String,
     pub session_seconds: i64,
     pub worked_seconds: i64,
+    pub estimate_minutes: i64,
+    pub extended_minutes: i64,
 }
 
 const WORKED: &str = "(SELECT COALESCE(SUM(MAX(0, COALESCE(s.ended_at, ?1) - s.started_at)), 0) \
@@ -115,6 +117,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_extended(&self, id: i64, minutes: i64) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET extended_minutes = ?2 WHERE id = ?1", [id, minutes])?;
+        Ok(())
+    }
+
     /// 오늘에서 뺀다. 지우지 않고 다음 날 가져올지 묻는다.
     pub fn postpone(&self, id: i64) -> Result<()> {
         self.conn.execute("UPDATE tasks SET status = 'postponed' WHERE id = ?1 AND status = 'planned'", [id])?;
@@ -185,7 +192,8 @@ impl Store {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT o.id, t.id, t.title, MAX(0, ?1 - o.started_at), {WORKED}
+                    "SELECT o.id, t.id, t.title, MAX(0, ?1 - o.started_at), {WORKED},
+                         t.estimate_minutes, t.extended_minutes
                      FROM sessions o JOIN tasks t ON t.id = o.task_id WHERE o.ended_at IS NULL"
                 ),
                 [now],
@@ -196,6 +204,8 @@ impl Store {
                         title: r.get(2)?,
                         session_seconds: r.get(3)?,
                         worked_seconds: r.get(4)?,
+                        estimate_minutes: r.get(5)?,
+                        extended_minutes: r.get(6)?,
                     })
                 },
             )

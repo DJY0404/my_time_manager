@@ -16,10 +16,13 @@ export interface Running {
   title: string;
   sessionSeconds: number;
   workedSeconds: number;
+  estimateMinutes: number;
+  extendedMinutes: number;
 }
 export interface View {
   tasks: Task[];
   running: Running | null;
+  alert: "interval" | "estimate" | null;
   reason: string | null;
   snoozed: boolean;
   leftovers: Task[];

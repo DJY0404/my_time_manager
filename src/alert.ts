@@ -6,11 +6,16 @@ import { getView, minutesText, showProblem, type Problem } from "./api";
 let taskId: number | null = null;
 
 async function paint(): Promise<void> {
-  const { running } = await getView();
+  const { running, alert } = await getView();
   taskId = running?.taskId ?? null;
-  if (running) {
-    document.querySelector("#message")!.textContent = `${running.title} 시작한 지 ${minutesText(Math.floor(running.sessionSeconds / 60))} 지났어`;
-  }
+  if (!running) return;
+  const estimate = alert === "estimate";
+  document.querySelector<HTMLElement>("#continue")!.hidden = estimate;
+  document.querySelector<HTMLElement>("#extend")!.hidden = !estimate;
+  document.querySelector("#title")!.textContent = running.title;
+  document.querySelector("#message")!.textContent = estimate
+    ? `예상한 ${minutesText(running.estimateMinutes + running.extendedMinutes)}이 됐어. 끝났어? 더 할래?`
+    : `시작한 지 ${minutesText(Math.floor(running.sessionSeconds / 60))} 지났어`;
 }
 
 function on(id: string, action: () => Promise<unknown>): void {
@@ -25,6 +30,7 @@ function on(id: string, action: () => Promise<unknown>): void {
 }
 
 on("#continue", () => invoke("dismiss_alert"));
+on("#extend", () => invoke("extend_task"));
 on("#complete", () => invoke("complete_task", { id: taskId }));
 on("#stop", () => invoke("stop_task"));
 void listen("changed", paint);

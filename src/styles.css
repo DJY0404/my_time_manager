@@ -12,7 +12,7 @@ button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 input { min-width: 0; flex: 1; }
 input.bad { border-color: var(--bad); outline: 1px solid var(--bad); }
-#time, input.time { flex: 0 0 110px; }
+#draft #time, input.time { flex: 0 0 110px; }
 ul { list-style: none; margin: 12px 0; padding: 0; }
 li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 li .title { flex: 1 1 calc(100% - 40px); overflow-wrap: anywhere; }
@@ -40,6 +40,7 @@ body.mini #name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis
 body.mini #clock { font-size: 20px; font-variant-numeric: tabular-nums; }
 body.mini #hide { position: absolute; top: 6px; right: 6px; border: 0; padding: 0 7px; }
 body.alert { display: flex; flex-direction: column; justify-content: space-between; padding: 16px; }
-body.alert #message { margin: 0; font-size: 16px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+body.alert p { margin: 0; }
+body.alert #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .buttons { display: flex; gap: 8px; }
 .buttons button { flex: 1; }

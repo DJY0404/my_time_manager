@@ -17,10 +17,19 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, We
 const DEFAULT_ALERT_MINUTES: i64 = 30;
 const SNOOZE_SECONDS: i64 = 10 * 60;
 
+#[derive(Serialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum AlertKind {
+    /// 30분마다
+    Interval,
+    /// 예상 시간이 됨
+    Estimate,
+}
+
 struct App {
     store: Mutex<Store>,
-    /// 알림 창이 떠 있으면 그 작업 구간의 id
-    alert_session: Mutex<Option<i64>>,
+    /// 알림 창이 떠 있으면 그 작업 구간의 id와 종류
+    alert_session: Mutex<Option<(i64, AlertKind)>>,
     alert_minutes: i64,
 }
 
@@ -28,7 +37,7 @@ impl App {
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn alert(&self) -> MutexGuard<'_, Option<i64>> {
+    fn alert(&self) -> MutexGuard<'_, Option<(i64, AlertKind)>> {
         self.alert_session.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -39,6 +48,7 @@ struct View {
     /// 제안 순서대로: 진행 중, 할 일, 완료
     tasks: Vec<Task>,
     running: Option<Running>,
+    alert: Option<AlertKind>,
     /// 맨 앞에 제안한 일의 이유
     reason: Option<&'static str>,
     /// "나중에"를 눌러 다시 묻기를 기다리는 중
@@ -89,7 +99,7 @@ fn refresh(app: &AppHandle) -> Reply<()> {
     let running = state.store().running(now())?;
     let stale = {
         let mut alert = state.alert();
-        let stale = alert.is_some() && *alert != running.as_ref().map(|r| r.session_id);
+        let stale = alert.is_some_and(|(id, _)| running.as_ref().map(|r| r.session_id) != Some(id));
         if stale {
             *alert = None;
         }
@@ -134,6 +144,7 @@ fn view(state: State<App>) -> Reply<View> {
     Ok(View {
         reason: tasks.iter().find(|t| t.status == "planned").map(|t| order::reason(t, ordered)),
         running: store.running(now)?,
+        alert: state.alert().map(|(_, kind)| kind),
         leftovers: store.leftovers(&today(), now)?,
         ask_carry: store.setting("carry_asked_day")?.as_deref() != Some(today().as_str()),
         snoozed: snooze_until(&store)?.is_some_and(|at| now < at),
@@ -281,6 +292,18 @@ fn dismiss_alert(app: AppHandle, state: State<App>) {
 }
 
 #[tauri::command]
+fn extend_task(app: AppHandle, state: State<App>) -> Reply<()> {
+    {
+        let store = state.store();
+        if let Some(r) = store.running(now())? {
+            store.set_extended(r.task_id, alarm::extend(r.estimate_minutes, r.extended_minutes, r.worked_seconds))?;
+        }
+    }
+    dismiss_alert(app.clone(), app.state());
+    refresh(&app)
+}
+
+#[tauri::command]
 fn hide_mini(app: AppHandle) {
     hide(&app, "mini");
 }
@@ -291,17 +314,35 @@ fn hide_mini(app: AppHandle) {
 /// 저장소를 잠근 채로 창을 건드리면 서로 멈춘다. 잠금은 항상 블록 안에서 끝낸다.
 fn tick(app: &AppHandle) -> Reply<()> {
     let state = app.state::<App>();
+    let mut outdated = false;
     let show = {
         let store = state.store();
         match store.running(now())? {
-            Some(r) => match alarm::due(r.session_seconds, state.alert_minutes, store.notified(r.session_id)?) {
-                Some(count) => {
+            Some(r) => {
+                let due = alarm::due(r.session_seconds, state.alert_minutes, store.notified(r.session_id)?);
+                if let Some(count) = due {
                     store.set_notified(r.session_id, count)?;
-                    *state.alert() = Some(r.session_id);
-                    Some("alert")
                 }
-                None => None,
-            },
+                // 겹치면 예상 시간 알림만 띄운다.
+                let kind = if alarm::estimate_reached(r.worked_seconds, r.estimate_minutes + r.extended_minutes) {
+                    Some(AlertKind::Estimate)
+                } else {
+                    due.map(|_| AlertKind::Interval)
+                };
+                let mut alert = state.alert();
+                let open = alert.map(|(_, kind)| kind);
+                if kind.is_some() && (kind != open || due.is_some()) {
+                    *alert = kind.map(|k| (r.session_id, k));
+                    Some("alert")
+                } else {
+                    // 예상 시간을 늘려서 더는 물을 필요가 없으면 닫는다.
+                    outdated = kind.is_none() && open == Some(AlertKind::Estimate);
+                    if outdated {
+                        *alert = None;
+                    }
+                    None
+                }
+            }
             // 일하는 도중에는 묻지 않고, 그 일이 끝난 뒤 새 날의 입력 창을 띄운다.
             None if store.setting("last_day")?.as_deref() != Some(today().as_str()) => {
                 store.set_setting("last_day", &today())?;
@@ -315,6 +356,9 @@ fn tick(app: &AppHandle) -> Reply<()> {
             None => None,
         }
     };
+    if outdated {
+        hide(app, "alert");
+    }
     if let Some(label) = show {
         let _ = app.emit("changed", ());
         show_quietly(app, label);
@@ -486,7 +530,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .invoke_handler(tauri::generate_handler![
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
-            set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks
+            set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks, extend_task
         ])
         .setup(|app| {
             if let Err(e) = setup(app) {

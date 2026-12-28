@@ -2,9 +2,9 @@
 <html lang="ko">
   <head><meta charset="UTF-8" /><title>알림</title></head>
   <body class="alert">
-    <p id="message"></p>
+    <div><p id="title"></p><p id="message"></p></div>
     <p id="problem" role="alert" hidden></p>
-    <div class="buttons"><button id="continue" class="primary">계속</button><button id="complete">완료</button><button id="stop">중단</button></div>
+    <div class="buttons"><button id="continue" class="primary">계속</button><button id="extend" class="primary" hidden>15분 연장</button><button id="complete">완료</button><button id="stop">중단</button></div>
     <script type="module" src="/src/alert.ts"></script>
   </body>
 </html>

@@ -238,7 +238,7 @@ function taskRow(task: Task): HTMLLIElement {
 function paintTimes(tasks: Task[]): void {
   for (const task of tasks) {
     const cell = list.querySelector<HTMLElement>(`[data-task="${task.id}"]`);
-    if (cell) cell.textContent = `${task.workedSeconds ? `${clockText(task.workedSeconds)} / ` : ""}${minutesText(task.estimateMinutes)}`;
+    if (cell) cell.textContent = `${task.workedSeconds ? `${clockText(task.workedSeconds)} / ` : ""}${minutesText(task.estimateMinutes)}${task.extendedMinutes ? ` (+${minutesText(task.extendedMinutes)})` : ""}`;
   }
 }
 
@@ -260,7 +260,9 @@ async function render(): Promise<void> {
     );
     paintTimes(tasks);
     $("#hint").hidden = tasks.length > 0;
-    $("#total").textContent = `예상 시간 합계: ${minutesText(tasks.reduce((sum, t) => sum + t.estimateMinutes, 0))}`;
+    const open = tasks.filter((t) => t.status !== "done");
+    const left = open.reduce((sum, t) => sum + Math.max(0, t.estimateMinutes + t.extendedMinutes - Math.floor(t.workedSeconds / 60)), 0);
+    $("#total").textContent = `예상 시간 합계: ${minutesText(tasks.reduce((sum, t) => sum + t.estimateMinutes, 0))} · 남은 일 ${open.length}개, ${minutesText(left)}`;
   } catch (e) {
     showProblem(e as Problem);
   }
