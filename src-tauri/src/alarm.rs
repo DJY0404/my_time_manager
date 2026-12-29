@@ -1,4 +1,42 @@
-//! 경과 알림을 언제 띄울지 정한다.
+//! 어떤 알림을 언제 띄울지 정한다.
+
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    /// 30분마다
+    Interval,
+    /// 예상 시간이 됨
+    Estimate,
+    /// 자리를 비웠다 돌아옴
+    Return,
+    /// 일하던 중에 앱이 꺼졌다 다시 켜짐
+    Restart,
+}
+
+pub struct Facts {
+    pub away: bool,
+    pub restarted: bool,
+    pub unanswered: bool,
+    pub estimate_reached: bool,
+    pub interval_due: bool,
+}
+
+/// 지금 떠 있어야 하는 알림 하나. open은 이미 떠 있는 알림이다.
+pub fn choose(facts: &Facts, open: Option<Kind>) -> Option<Kind> {
+    if facts.away {
+        None
+    } else if facts.restarted {
+        Some(Kind::Restart)
+    } else if facts.unanswered {
+        Some(Kind::Return)
+    } else if facts.estimate_reached {
+        Some(Kind::Estimate)
+    } else if facts.interval_due || open == Some(Kind::Interval) {
+        Some(Kind::Interval)
+    } else {
+        None
+    }
+}
 
 /// 지금까지 지나간 알림 횟수.
 pub fn passed(session_seconds: i64, interval_minutes: i64) -> i64 {
@@ -23,7 +61,27 @@ pub fn extend(estimate_minutes: i64, extended_minutes: i64, worked_seconds: i64)
 
 #[cfg(test)]
 mod tests {
-    use super::{due, estimate_reached, extend};
+    use super::{choose, due, estimate_reached, extend, Facts, Kind};
+
+    const NOTHING: Facts =
+        Facts { away: false, restarted: false, unanswered: false, estimate_reached: false, interval_due: false };
+
+    #[test]
+    fn only_the_most_important_alert_is_shown() {
+        let all = Facts { away: false, restarted: true, unanswered: true, estimate_reached: true, interval_due: true };
+        assert_eq!(choose(&Facts { away: true, ..all }, Some(Kind::Interval)), None);
+        assert_eq!(choose(&all, None), Some(Kind::Restart));
+        assert_eq!(choose(&Facts { restarted: false, ..all }, None), Some(Kind::Return));
+        assert_eq!(choose(&Facts { restarted: false, unanswered: false, ..all }, None), Some(Kind::Estimate));
+        assert_eq!(choose(&Facts { interval_due: true, ..NOTHING }, None), Some(Kind::Interval));
+    }
+
+    #[test]
+    fn interval_alert_stays_until_answered_but_estimate_closes_when_extended() {
+        assert_eq!(choose(&NOTHING, Some(Kind::Interval)), Some(Kind::Interval));
+        assert_eq!(choose(&NOTHING, Some(Kind::Estimate)), None);
+        assert_eq!(choose(&NOTHING, None), None);
+    }
 
     #[test]
     fn estimate_is_reached_at_the_exact_minute() {

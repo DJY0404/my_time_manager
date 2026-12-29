@@ -4,6 +4,11 @@
 //! 같으면 아무것도 하지 않아서, 여기서 띄운 창을 Tauri로 숨기면 숨겨지지 않는다.
 
 use tauri::WebviewWindow;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows_sys::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, MessageBoxW, SetWindowPos, ShowWindow, HWND_TOP, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
@@ -29,6 +34,24 @@ pub fn show_without_focus(window: &WebviewWindow) {
             );
         }
     }
+}
+
+/// 마지막 키보드·마우스 입력 뒤로 지난 시간(초)
+pub fn idle_seconds() -> i64 {
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if GetLastInputInfo(&mut info) == 0 {
+            return 0;
+        }
+        i64::from(GetTickCount().wrapping_sub(info.dwTime) / 1000)
+    }
+}
+
+/// 게임, 영상, 발표처럼 전체 화면을 쓰는 중인지
+pub fn fullscreen() -> bool {
+    let mut state = 0;
+    let ok = unsafe { SHQueryUserNotificationState(&mut state) } == 0;
+    ok && matches!(state, QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 pub fn hide(window: &WebviewWindow) {

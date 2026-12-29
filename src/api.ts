@@ -18,11 +18,13 @@ export interface Running {
   workedSeconds: number;
   estimateMinutes: number;
   extendedMinutes: number;
+  awaySince: number | null;
+  unansweredSeconds: number;
 }
 export interface View {
   tasks: Task[];
   running: Running | null;
-  alert: "interval" | "estimate" | null;
+  alert: "interval" | "estimate" | "return" | "restart" | null;
   reason: string | null;
   snoozed: boolean;
   leftovers: Task[];

@@ -32,10 +32,22 @@ pub struct Running {
     pub worked_seconds: i64,
     pub estimate_minutes: i64,
     pub extended_minutes: i64,
+    /// 자리를 비운 상태라면 그 시작 시각
+    pub away_since: Option<i64>,
+    /// 비운 동안 일했는지 아직 답하지 않은 시간
+    pub unanswered_seconds: i64,
 }
 
-const WORKED: &str = "(SELECT COALESCE(SUM(MAX(0, COALESCE(s.ended_at, ?1) - s.started_at)), 0) \
-                      FROM sessions s WHERE s.task_id = t.id)";
+/// 한 구간(s)의 작업 시간. 일했다고 답하지 않은 자리 비움은 뺀다. 미응답도 쉰 것으로 계산한다.
+const SPAN: &str = "MAX(0, COALESCE(s.ended_at, ?1) - s.started_at - \
+                    (SELECT COALESCE(SUM(MAX(0, COALESCE(b.ended_at, ?1) - b.started_at)), 0) FROM breaks b \
+                     WHERE b.session_id = s.id AND b.counted_as_work IS NOT 1))";
+
+fn worked() -> String {
+    format!("(SELECT COALESCE(SUM({SPAN}), 0) FROM sessions s WHERE s.task_id = t.id)")
+}
+
+const LATEST: i64 = 3;
 
 const TASK: &str = "t.id, t.title, t.estimate_minutes, t.status, t.must_do, t.carried, t.extended_minutes";
 
@@ -55,15 +67,12 @@ fn read_task(r: &Row) -> Result<Task> {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        // 저장 형식을 바꾸기 전에 v1 데이터를 따로 남겨둔다.
-        let is_v1: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'tasks')
-             AND (SELECT user_version FROM pragma_user_version) = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        let backup = path.with_file_name("data-v1-backup.db");
-        if is_v1 && !backup.exists() {
+        // 저장 형식을 바꾸기 전에 예전 데이터를 따로 남겨둔다.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let has_data: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'tasks')", [], |r| r.get(0))?;
+        let backup = path.with_file_name(format!("data-v{}-backup.db", version.max(1)));
+        if has_data && version < LATEST && !backup.exists() {
             conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
         }
         Self::init(conn)
@@ -71,7 +80,7 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
+            "PRAGMA foreign_keys = OFF;
              CREATE TABLE IF NOT EXISTS tasks (
                  id INTEGER PRIMARY KEY,
                  title TEXT NOT NULL,
@@ -100,6 +109,42 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 3 {
+            // '못했음' 상태를 허용하려면 표를 새로 만들어 옮겨야 한다.
+            // 전에 완료한 일은 마지막으로 일한 시각을 완료 시각으로 삼고, 없으면 비워둔다.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE tasks_new (
+                     id INTEGER PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     estimate_minutes INTEGER NOT NULL CHECK (estimate_minutes > 0),
+                     plan_date TEXT NOT NULL,
+                     sort_order INTEGER NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN ('planned','running','done','failed','postponed','canceled')),
+                     must_do INTEGER NOT NULL DEFAULT 0,
+                     carried INTEGER NOT NULL DEFAULT 0,
+                     extended_minutes INTEGER NOT NULL DEFAULT 0,
+                     finished_at INTEGER
+                 );
+                 INSERT INTO tasks_new
+                     SELECT id, title, estimate_minutes, plan_date, sort_order, status, must_do, carried, extended_minutes,
+                         CASE WHEN status = 'done' THEN (SELECT MAX(ended_at) FROM sessions WHERE task_id = tasks.id) END
+                     FROM tasks;
+                 DROP TABLE tasks;
+                 ALTER TABLE tasks_new RENAME TO tasks;
+                 CREATE TABLE breaks (
+                     id INTEGER PRIMARY KEY,
+                     session_id INTEGER NOT NULL REFERENCES sessions(id),
+                     started_at INTEGER NOT NULL,
+                     ended_at INTEGER,
+                     counted_as_work INTEGER
+                 );
+                 CREATE INDEX breaks_by_session ON breaks (session_id);
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            )?;
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(Self { conn })
     }
 
@@ -154,9 +199,10 @@ impl Store {
     /// 오늘 목록. 자정을 넘겨 진행 중인 일도 함께 보여준다.
     pub fn tasks(&self, day: &str, now: i64) -> Result<Vec<Task>> {
         let mut query = self.conn.prepare(&format!(
-            "SELECT {TASK}, {WORKED} FROM tasks t
-             WHERE t.status = 'running' OR (t.plan_date = ?2 AND t.status IN ('planned','done'))
-             ORDER BY t.sort_order"
+            "SELECT {TASK}, {} FROM tasks t
+             WHERE t.status = 'running' OR (t.plan_date = ?2 AND t.status IN ('planned','done','failed'))
+             ORDER BY t.sort_order",
+            worked()
         ))?;
         let rows = query.query_map(params![now, day], read_task)?;
         rows.collect()
@@ -165,9 +211,10 @@ impl Store {
     /// 지난 날짜에 끝내지 못했거나 오늘에서 뺐던 일
     pub fn leftovers(&self, day: &str, now: i64) -> Result<Vec<Task>> {
         let mut query = self.conn.prepare(&format!(
-            "SELECT {TASK}, {WORKED} FROM tasks t
+            "SELECT {TASK}, {} FROM tasks t
              WHERE t.plan_date < ?2 AND t.status IN ('planned','postponed')
-             ORDER BY t.plan_date, t.sort_order"
+             ORDER BY t.plan_date, t.sort_order",
+            worked()
         ))?;
         let rows = query.query_map(params![now, day], read_task)?;
         rows.collect()
@@ -192,9 +239,12 @@ impl Store {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT o.id, t.id, t.title, MAX(0, ?1 - o.started_at), {WORKED},
-                         t.estimate_minutes, t.extended_minutes
-                     FROM sessions o JOIN tasks t ON t.id = o.task_id WHERE o.ended_at IS NULL"
+                    "SELECT s.id, t.id, t.title, {SPAN}, {}, t.estimate_minutes, t.extended_minutes,
+                         (SELECT started_at FROM breaks WHERE session_id = s.id AND ended_at IS NULL),
+                         (SELECT COALESCE(SUM(ended_at - started_at), 0) FROM breaks
+                          WHERE session_id = s.id AND ended_at IS NOT NULL AND counted_as_work IS NULL)
+                     FROM sessions s JOIN tasks t ON t.id = s.task_id WHERE s.ended_at IS NULL",
+                    worked()
                 ),
                 [now],
                 |r| {
@@ -206,10 +256,42 @@ impl Store {
                         worked_seconds: r.get(4)?,
                         estimate_minutes: r.get(5)?,
                         extended_minutes: r.get(6)?,
+                        away_since: r.get(7)?,
+                        unanswered_seconds: r.get(8)?,
                     })
                 },
             )
             .optional()
+    }
+
+    /// 자리 비움을 시작한다. 구간 시작이나 앞선 자리 비움보다 앞으로 가지 않게 맞춘다.
+    pub fn leave(&self, session_id: i64, at: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO breaks (session_id, started_at)
+             SELECT s.id, MAX(?2, s.started_at, COALESCE((SELECT MAX(ended_at) FROM breaks WHERE session_id = s.id), 0))
+             FROM sessions s WHERE s.id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM breaks WHERE session_id = s.id AND ended_at IS NULL)",
+            [session_id, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn come_back(&self, session_id: i64, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE breaks SET ended_at = MAX(started_at, ?2) WHERE session_id = ?1 AND ended_at IS NULL",
+            [session_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// 비운 동안 일했는지에 대한 답. 아직 답하지 않은 자리 비움에 모두 적용한다.
+    pub fn answer_breaks(&self, session_id: i64, worked: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE breaks SET counted_as_work = ?2
+             WHERE session_id = ?1 AND ended_at IS NOT NULL AND counted_as_work IS NULL",
+            params![session_id, worked],
+        )?;
+        Ok(())
     }
 
     /// 다른 일을 하고 있었으면 그 일은 중단하고 새로 시작한다.
@@ -234,6 +316,11 @@ impl Store {
         self.finish(id, now, "done")
     }
 
+    /// 못 했다고 기록한다. 다음 날 다시 묻지 않는다.
+    pub fn fail(&mut self, id: i64, now: i64) -> Result<()> {
+        self.finish(id, now, "failed")
+    }
+
     /// 목록에서만 빼고 일한 기록은 남긴다.
     pub fn delete(&mut self, id: i64, now: i64) -> Result<()> {
         self.finish(id, now, "canceled")
@@ -249,7 +336,7 @@ impl Store {
         if running {
             close_open_session(&tx, now)?;
         }
-        tx.execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![id, status])?;
+        tx.execute("UPDATE tasks SET status = ?2, finished_at = ?3 WHERE id = ?1", params![id, status, now])?;
         tx.commit()
     }
 
@@ -290,6 +377,7 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 fn close_open_session(tx: &Transaction, now: i64) -> Result<()> {
     tx.execute("UPDATE tasks SET status = 'planned' WHERE status = 'running'", [])?;
+    tx.execute("UPDATE breaks SET ended_at = MAX(started_at, ?1) WHERE ended_at IS NULL", [now])?;
     tx.execute("UPDATE sessions SET ended_at = MAX(started_at, ?1) WHERE ended_at IS NULL", [now])?;
     Ok(())
 }
@@ -392,6 +480,50 @@ mod tests {
     }
 
     #[test]
+    fn rest_is_excluded_and_work_is_included() {
+        let mut s = store();
+        s.start(1, 1000).unwrap();
+        s.leave(1, 1600).unwrap();
+        s.leave(1, 1700).unwrap();
+        let r = s.running(2000).unwrap().unwrap();
+        assert_eq!((r.session_seconds, r.away_since, r.unanswered_seconds), (600, Some(1600), 0));
+        s.come_back(1, 2200).unwrap();
+        // 미응답은 쉰 것으로 계산한다.
+        let r = s.running(2300).unwrap().unwrap();
+        assert_eq!((r.session_seconds, r.worked_seconds, r.away_since, r.unanswered_seconds), (700, 700, None, 600));
+        s.answer_breaks(1, true).unwrap();
+        assert_eq!(s.running(2300).unwrap().unwrap().worked_seconds, 1300);
+        s.leave(1, 2300).unwrap();
+        s.come_back(1, 2400).unwrap();
+        s.answer_breaks(1, false).unwrap();
+        let r = s.running(2500).unwrap().unwrap();
+        assert_eq!((r.worked_seconds, r.unanswered_seconds), (1400, 0));
+        s.stop(2500).unwrap();
+        assert_eq!(task(&s, 1, 9999).worked_seconds, 1400);
+    }
+
+    #[test]
+    fn stopping_while_away_ends_the_break_too() {
+        let mut s = store();
+        s.start(1, 1000).unwrap();
+        s.leave(1, 500).unwrap();
+        s.stop(2000).unwrap();
+        assert_eq!(task(&s, 1, 9999).worked_seconds, 0);
+        s.start(1, 3000).unwrap();
+        assert_eq!(s.running(3100).unwrap().unwrap().away_since, None);
+    }
+
+    #[test]
+    fn failed_task_is_recorded_and_not_asked_again() {
+        let mut s = store();
+        s.start(1, 0).unwrap();
+        s.fail(1, 60).unwrap();
+        assert!(s.running(100).unwrap().is_none());
+        assert_eq!((task(&s, 1, 100).status.as_str(), task(&s, 1, 100).worked_seconds), ("failed", 60));
+        assert_eq!(s.leftovers("2026-12-29", 0).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
     fn my_order_is_kept_for_that_day_only_and_new_tasks_go_last() {
         let mut s = store();
         s.save_order(&[2, 1], DAY).unwrap();
@@ -447,6 +579,7 @@ mod tests {
             assert_eq!(task(&s, 1, 0).title, "어제 적은 일");
         }
         assert!(dir.join("data-v1-backup.db").exists());
+        assert!(!dir.join("data-v3-backup.db").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

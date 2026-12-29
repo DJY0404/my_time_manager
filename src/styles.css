@@ -38,6 +38,7 @@ body.mini, body.alert { height: 100vh; border: 1px solid var(--accent); overflow
 body.mini { padding: 10px 36px 10px 14px; cursor: move; }
 body.mini #name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 body.mini #clock { font-size: 20px; font-variant-numeric: tabular-nums; }
+body.mini.away #clock { color: var(--muted); }
 body.mini #hide { position: absolute; top: 6px; right: 6px; border: 0; padding: 0 7px; }
 body.alert { display: flex; flex-direction: column; justify-content: space-between; padding: 16px; }
 body.alert p { margin: 0; }
