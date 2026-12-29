@@ -117,15 +117,13 @@ fn refresh(app: &AppHandle) -> Reply<()> {
 
 fn hide(app: &AppHandle, label: &str) {
     if let Some(w) = app.get_webview_window(label) {
-        let _ = w.hide();
+        win::hide(&w);
     }
 }
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        win::show_with_focus(&w);
     }
 }
 
@@ -543,7 +541,7 @@ fn main() {
             // 창을 닫아도 앱은 트레이에 남는다.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                hide(window.app_handle(), window.label());
             }
         })
         .run(tauri::generate_context!());

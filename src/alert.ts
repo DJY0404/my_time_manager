@@ -31,7 +31,7 @@ function on(id: string, action: () => Promise<unknown>): void {
 
 on("#continue", () => invoke("dismiss_alert"));
 on("#extend", () => invoke("extend_task"));
-on("#complete", () => invoke("complete_task", { id: taskId }));
+on("#complete", () => (taskId === null ? invoke("dismiss_alert") : invoke("complete_task", { id: taskId })));
 on("#stop", () => invoke("stop_task"));
 void listen("changed", paint);
 setInterval(paint, 5000);

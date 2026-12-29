@@ -1,9 +1,12 @@
 //! 윈도우 전용 코드는 이 모듈에만 둔다.
+//!
+//! 창을 띄우고 숨기는 일은 모두 여기 함수로 한다. Tauri의 show/hide는 자기가 기억하는 상태와
+//! 같으면 아무것도 하지 않아서, 여기서 띄운 창을 Tauri로 숨기면 숨겨지지 않는다.
 
 use tauri::WebviewWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, MessageBoxW, SetWindowPos, ShowWindow, HWND_TOP, HWND_TOPMOST, MB_ICONERROR, MB_OK, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
 };
 
 /// 입력 포커스를 빼앗지 않고 창을 맨 앞에 띄운다.
@@ -26,6 +29,25 @@ pub fn show_without_focus(window: &WebviewWindow) {
             );
         }
     }
+}
+
+pub fn hide(window: &WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0 as _, SW_HIDE);
+        }
+    }
+}
+
+/// 창을 띄우고 입력 포커스도 준다.
+pub fn show_with_focus(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0 as _, SW_SHOW);
+        }
+    }
+    let _ = window.set_focus();
 }
 
 /// 화면을 띄울 수 없을 때 쓰는 기본 오류 창.
