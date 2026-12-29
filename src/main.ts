@@ -61,25 +61,36 @@ function say(text: string, ...buttons: HTMLButtonElement[]): void {
   proposal.replaceChildren(line, row);
 }
 
-const stopForm = $<HTMLFormElement>("#stopped");
-const stopReason = $<HTMLInputElement>("#stop-reason");
-let stoppedSession: number | null = null;
+const reasonForm = $<HTMLFormElement>("#stopped");
+const reasonInput = $<HTMLInputElement>("#stop-reason");
+let asked: View["ask"] = null;
 
-/** 중단 사유 칸. 다른 변화로 다시 그려도 적던 글은 그대로 둔다. */
-function paintStopped({ stopped }: View): void {
-  stopForm.hidden = stopped === null;
-  if (stopped && stopped.sessionId !== stoppedSession) {
-    stopReason.value = "";
-    $("#stopped-text").textContent = `"${stopped.title}" 중단했어. 왜 멈췄는지 적어둘래? 안 적어도 돼.`;
+/** 중단하거나 못한 이유를 묻는 칸. 다른 변화로 다시 그려도 적던 글은 그대로 둔다. */
+function paintAsk({ ask }: View): void {
+  reasonForm.hidden = ask === null;
+  if (ask && (ask.id !== asked?.id || ask.why !== asked.why)) {
+    const fail = ask.why === "fail";
+    reasonInput.value = ask.reason;
+    reasonInput.placeholder = fail ? "예: 앞의 일이 오래 걸려서" : "예: 전화가 와서";
+    $("#stopped-text").textContent = fail
+      ? `"${ask.title}" 왜 못했어? 적어두면 나중에 기록에서 볼 수 있어.`
+      : `"${ask.title}" 중단했어. 왜 멈췄는지 적어둘래? 안 적어도 돼.`;
   }
-  stoppedSession = stopped?.sessionId ?? null;
+  asked = ask;
 }
-const answerStop = (reason: string) => run("answer_stop", { sessionId: stoppedSession, reason });
-stopForm.addEventListener("submit", (e) => {
+const answerReason = async (reason: string) => asked === null || (await run("answer_reason", { why: asked.why, id: asked.id, reason }));
+/** 적던 이유가 있으면 저장하고 나서 다음 일을 한다. */
+const keepReason = async () => !reasonInput.value.trim() || reasonForm.hidden || (await answerReason(reasonInput.value));
+async function runAndAsk(command: string, args = {}): Promise<void> {
+  if (!(await keepReason()) || !(await run(command, args))) return;
+  await render();
+  reasonInput.focus();
+}
+reasonForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  void answerStop(stopReason.value);
+  void answerReason(reasonInput.value);
 });
-$("#stop-skip").addEventListener("click", () => answerStop(""));
+$("#stop-skip").addEventListener("click", () => answerReason(""));
 
 /** 지난 일을 오늘로 가져올지 묻는다. 묻는 중이면 true. */
 function paintCarry({ leftovers, askCarry, running }: View): boolean {
@@ -101,7 +112,7 @@ function paintCarry({ leftovers, askCarry, running }: View): boolean {
     label.append(check, `${t.title} (${minutesText(t.estimateMinutes)})`);
     const line = document.createElement("div");
     line.className = "leftover";
-    line.append(label, button("못했음", () => run("fail_task", { id: t.id })));
+    line.append(label, button("못했음", () => runAndAsk("fail_task", { id: t.id })));
     return line;
   });
   const carry = async (ids: number[]) => {
@@ -145,7 +156,7 @@ function paintProposal({ tasks, running, reason, snoozed }: View, asking: boolea
   const optional = planned.filter((t) => !t.mustDo).map((t) => t.id).reverse();
   say(
     changed ? `순서를 고쳤어. "${first.title}"부터 시작할까?` : `"${first.title}"부터 하는 게 어때? ${reason}`,
-    button("이대로 시작", async () => { changed = false; await run("start_task", { id: first.id }); }, "primary"),
+    button("이대로 시작", async () => { changed = false; if (await keepReason()) await run("start_task", { id: first.id }); }, "primary"),
     button("다른 거 먼저", () => { picking = true; void render(); }),
     button("짧은 것부터", () => opinion("shortest_first")),
     button("너무 많아", () => {
@@ -240,40 +251,62 @@ function editRow(task: Task): HTMLLIElement {
   return row;
 }
 
-function taskRow(task: Task): HTMLLIElement {
+function mustButton(task: Task): HTMLButtonElement {
+  const must = button("꼭", () => run("set_must", { id: task.id, must: !task.mustDo }), task.mustDo ? "must on" : "must");
+  must.title = "그날 꼭 해야 하는 일";
+  must.ariaPressed = String(task.mustDo);
+  return must;
+}
+const editButton = (task: Task) => button("수정", () => { editing = task.id; void render(); });
+const deleteButton = (task: Task) => button("삭제", () => confirm(`"${task.title}" 삭제할까?`) && run("delete_task", { id: task.id }));
+
+/** tomorrow: 내일 목록에서는 아직 시작하거나 끝낼 수 없다. */
+function taskRow(task: Task, tomorrow = false): HTMLLIElement {
   const row = document.createElement("li");
   row.className = task.status;
   row.dataset.id = String(task.id);
   const title = Object.assign(document.createElement("span"), { className: "title", textContent: task.title });
   const time = Object.assign(document.createElement("span"), { className: "worked" });
   time.dataset.task = String(task.id);
-  if (task.status === "planned") row.append(handle(row, task));
+  if (task.status === "planned" && !tomorrow) row.append(handle(row, task));
   row.append(title, time);
-  if (task.status === "planned") row.append(button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "primary" : ""));
-  if (task.status === "running") row.append(button("중단", async () => {
-    if (!(await run("stop_task"))) return;
-    await render();
-    stopReason.focus();
-  }));
+  if (task.status === "planned" && !tomorrow) row.append(button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "primary" : ""));
+  if (task.status === "running") row.append(button("중단", () => runAndAsk("stop_task")));
+  if (tomorrow) {
+    row.append(mustButton(task), editButton(task), deleteButton(task));
+    return row;
+  }
   if (task.status === "failed") row.append(Object.assign(document.createElement("span"), { className: "badge failed", textContent: "못했음" }));
   if (task.status === "planned" || task.status === "running") {
-    const must = button("꼭", () => run("set_must", { id: task.id, must: !task.mustDo }), task.mustDo ? "must on" : "must");
-    must.title = "오늘 꼭 해야 하는 일";
-    must.ariaPressed = String(task.mustDo);
-    row.append(must);
+    row.append(mustButton(task));
     row.append(button("완료", () => run("complete_task", { id: task.id })));
-    row.append(button("못했음", () => run("fail_task", { id: task.id })));
-    row.append(button("수정", () => { editing = task.id; void render(); }));
+    row.append(button("못했음", () => runAndAsk("fail_task", { id: task.id })));
+    row.append(editButton(task));
   }
-  row.append(button("삭제", () => confirm(`"${task.title}" 삭제할까?`) && run("delete_task", { id: task.id })));
+  row.append(deleteButton(task));
   return row;
 }
 
 function paintTimes(tasks: Task[]): void {
   for (const task of tasks) {
-    const cell = list.querySelector<HTMLElement>(`[data-task="${task.id}"]`);
+    const cell = document.querySelector<HTMLElement>(`[data-task="${task.id}"]`);
     if (cell) cell.textContent = `${task.workedSeconds ? `${clockText(task.workedSeconds)} / ` : ""}${minutesText(task.estimateMinutes)}${task.extendedMinutes ? ` (+${minutesText(task.extendedMinutes)})` : ""}`;
   }
+}
+
+let tomorrowDay = "";
+
+function fill(target: HTMLElement, tasks: Task[], row: (task: Task) => HTMLLIElement): void {
+  // 고치는 중인 줄은 다른 변화가 있어도 적던 내용을 지키기 위해 그대로 둔다.
+  const kept = editing === null ? null : target.querySelector<HTMLLIElement>(`li[data-editing="${editing}"]`);
+  target.replaceChildren(
+    ...tasks.map((t) => {
+      if (t.id !== editing) return row(t);
+      const edit = kept ?? editRow(t);
+      edit.dataset.editing = edit.dataset.id = String(t.id);
+      return edit;
+    }),
+  );
 }
 
 async function render(): Promise<void> {
@@ -281,19 +314,14 @@ async function render(): Promise<void> {
   try {
     const view = await getView();
     const { tasks } = view;
-    paintStopped(view);
+    paintAsk(view);
     paintProposal(view, paintCarry(view));
-    // 고치는 중인 줄은 다른 변화가 있어도 적던 내용을 지키기 위해 그대로 둔다.
-    const kept = editing === null ? null : list.querySelector<HTMLLIElement>(`li[data-editing="${editing}"]`);
-    list.replaceChildren(
-      ...tasks.map((t) => {
-        if (t.id !== editing) return taskRow(t);
-        const row = kept ?? editRow(t);
-        row.dataset.editing = row.dataset.id = String(t.id);
-        return row;
-      }),
-    );
-    paintTimes(tasks);
+    fill(list, tasks, taskRow);
+    fill($("#tomorrow-tasks"), view.tomorrow, (t) => taskRow(t, true));
+    paintTimes([...tasks, ...view.tomorrow]);
+    tomorrowDay = view.tomorrowDay;
+    $("#tomorrow-name").textContent = `${new Date(`${tomorrowDay}T00:00:00`).toLocaleDateString("ko-KR", { month: "long", day: "numeric", weekday: "long" })}에 할 일`;
+    $("#tomorrow-total").textContent = `예상 시간 합계: ${minutesText(view.tomorrow.reduce((sum, t) => sum + t.estimateMinutes, 0))}`;
     $("#hint").hidden = tasks.length > 0;
     const open = tasks.filter((t) => t.status === "planned" || t.status === "running");
     const left = open.reduce((sum, t) => sum + Math.max(0, t.estimateMinutes + t.extendedMinutes - Math.floor(t.workedSeconds / 60)), 0);
@@ -304,7 +332,8 @@ async function render(): Promise<void> {
 }
 
 async function add(start: boolean): Promise<void> {
-  if (await submit("add_task", draftTitle, draftTime, { must: draftMust.checked, start })) {
+  if (start && !(await keepReason())) return;
+  if (await submit("add_task", draftTitle, draftTime, { must: draftMust.checked, start, day: null })) {
     draft.reset();
     draftTitle.focus();
   }
@@ -315,9 +344,19 @@ draft.addEventListener("submit", (e) => {
 });
 $("#start-now").addEventListener("click", () => add(true));
 
-type Page = "tasks" | "record" | "settings";
+$<HTMLFormElement>("#tomorrow-draft").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = $<HTMLInputElement>("#tomorrow-title");
+  const must = $<HTMLInputElement>("#tomorrow-must").checked;
+  if (await submit("add_task", title, $<HTMLInputElement>("#tomorrow-time"), { must, start: false, day: tomorrowDay })) {
+    $<HTMLFormElement>("#tomorrow-draft").reset();
+    title.focus();
+  }
+});
+
+type Page = "tasks" | "tomorrow" | "record" | "settings";
 function open(page: Page): void {
-  for (const name of ["tasks", "record", "settings"] as const) {
+  for (const name of ["tasks", "tomorrow", "record", "settings"] as const) {
     $(`#page-${name}`).hidden = name !== page;
     $(`#tab-${name}`).ariaCurrent = name === page ? "page" : null;
   }
@@ -328,6 +367,10 @@ function open(page: Page): void {
   if (page === "settings") void renderSettings();
 }
 $("#tab-tasks").addEventListener("click", () => open("tasks"));
+$("#tab-tomorrow").addEventListener("click", () => {
+  open("tomorrow");
+  $("#tomorrow-title").focus();
+});
 $("#tab-record").addEventListener("click", () => open("record"));
 $("#tab-settings").addEventListener("click", () => open("settings"));
 open("tasks");

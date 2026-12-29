@@ -32,21 +32,31 @@ struct App {
     alert_session: Mutex<Option<(i64, Kind)>>,
     /// 꺼졌다 켜져서 이어할지 물어야 하는 작업 구간의 id
     restarted_session: Mutex<Option<i64>>,
-    /// 방금 중단해서 사유를 물어볼 작업 구간
-    stopped: Mutex<Option<Stopped>>,
+    /// 이유를 물어보는 중인 일
+    ask: Mutex<Option<Ask>>,
 }
 
-/// 중단한 구간의 id와 할 일 이름
-#[derive(Serialize, Clone)]
+#[derive(Serialize, serde::Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct Stopped {
-    session_id: i64,
+enum Why {
+    /// 왜 중단했는지. id는 작업 구간
+    Stop,
+    /// 왜 못했는지. id는 할 일
+    Fail,
+}
+
+#[derive(Serialize, Clone)]
+struct Ask {
+    why: Why,
+    id: i64,
     title: String,
+    /// 전에 적어둔 이유
+    reason: String,
 }
 
 impl App {
-    fn stopped(&self) -> MutexGuard<'_, Option<Stopped>> {
-        self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    fn ask(&self) -> MutexGuard<'_, Option<Ask>> {
+        self.ask.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
@@ -66,7 +76,10 @@ struct View {
     tasks: Vec<Task>,
     running: Option<Running>,
     alert: Option<Kind>,
-    stopped: Option<Stopped>,
+    ask: Option<Ask>,
+    /// 내일 날짜와 미리 적어둔 할 일
+    tomorrow_day: String,
+    tomorrow: Vec<Task>,
     /// 맨 앞에 제안한 일의 이유
     reason: Option<&'static str>,
     /// "나중에"를 눌러 다시 묻기를 기다리는 중
@@ -97,6 +110,10 @@ fn now() -> i64 {
 
 fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn tomorrow() -> String {
+    (chrono::Local::now().date_naive() + chrono::Days::new(1)).to_string()
 }
 
 fn check(title: &str, time: &str) -> Reply<(String, i64)> {
@@ -145,7 +162,7 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-/// page: tasks, record, settings
+/// page: tasks, tomorrow, record, settings
 fn open_page(app: &AppHandle, page: &str) {
     let _ = app.emit("show", page);
     show_main(app);
@@ -167,7 +184,9 @@ fn view(state: State<App>) -> Reply<View> {
         reason: tasks.iter().find(|t| t.status == "planned").map(|t| order::reason(t, ordered)),
         running: store.running(now)?,
         alert: state.alert().map(|(_, kind)| kind),
-        stopped: state.stopped().clone(),
+        ask: state.ask().clone(),
+        tomorrow: store.tasks(&tomorrow(), now)?.into_iter().filter(|t| t.status == "planned").collect(),
+        tomorrow_day: tomorrow(),
         leftovers: store.leftovers(&today(), now)?,
         ask_carry: store.setting("carry_asked_day")?.as_deref() != Some(today().as_str()),
         snoozed: snooze_until(&store)?.is_some_and(|at| now < at),
@@ -181,9 +200,11 @@ fn snooze_until(store: &Store) -> Reply<Option<i64>> {
 
 /// start: 적은 일을 제안 없이 바로 시작한다.
 #[tauri::command]
-fn add_task(app: AppHandle, state: State<App>, title: String, time: String, must: bool, start: bool) -> Reply<()> {
+fn add_task(app: AppHandle, state: State<App>, title: String, time: String, must: bool, start: bool, day: Option<String>) -> Reply<()> {
     let (title, minutes) = check(&title, &time)?;
-    let id = state.store().add(&title, minutes, must, &today())?;
+    // 내일 할 일을 적는 사이에 자정이 지나면, 화면에 보이던 날짜(이제 오늘)에 넣는다.
+    let day = day.filter(|d| *d == tomorrow()).unwrap_or_else(today);
+    let id = state.store().add(&title, minutes, must, &day)?;
     if start {
         return start_task(app.clone(), app.state(), id);
     }
@@ -276,7 +297,7 @@ fn delete_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
 
 #[tauri::command]
 fn start_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
-    *state.stopped() = None;
+    *state.ask() = None;
     {
         let mut store = state.store();
         store.start(id, now())?;
@@ -293,26 +314,30 @@ fn stop_task(app: AppHandle, state: State<App>) -> Reply<()> {
         let mut store = state.store();
         let running = store.running(now())?;
         store.stop(now())?;
-        running.map(|r| Stopped { session_id: r.session_id, title: r.title })
+        running.map(|r| Ask { why: Why::Stop, id: r.session_id, title: r.title, reason: String::new() })
     };
     if stopped.is_none() {
         return refresh(&app);
     }
     // 알림 창은 입력을 받지 않으므로 중단 사유는 할 일 창에서 묻는다.
-    *state.stopped() = stopped;
+    *state.ask() = stopped;
     refresh(&app)?;
     let _ = app.emit("show", "tasks");
     show_quietly(&app, "main");
     Ok(())
 }
 
-/// 중단 사유를 적는다. 비어 있으면 묻는 칸만 닫는다.
+/// 중단했거나 못한 이유를 적는다. 비어 있으면 묻는 칸만 닫는다.
 #[tauri::command]
-fn answer_stop(app: AppHandle, state: State<App>, session_id: i64, reason: String) -> Reply<()> {
+fn answer_reason(app: AppHandle, state: State<App>, why: Why, id: i64, reason: String) -> Reply<()> {
     if !reason.trim().is_empty() {
-        state.store().set_stop_reason(session_id, &reason)?;
+        let store = state.store();
+        match why {
+            Why::Stop => store.set_stop_reason(id, &reason)?,
+            Why::Fail => store.set_fail_reason(id, &reason)?,
+        }
     }
-    *state.stopped() = None;
+    *state.ask() = None;
     refresh(&app)
 }
 
@@ -394,7 +419,16 @@ fn complete_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
 
 #[tauri::command]
 fn fail_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
-    finish(&app, &state, id, Store::fail)
+    finish(&app, &state, id, Store::fail)?;
+    ask_fail_reason(app.clone(), app.state(), id)
+}
+
+/// 왜 못했는지 묻는다. 기록 화면에서 나중에 적거나 고칠 때도 쓴다.
+#[tauri::command]
+fn ask_fail_reason(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    let (title, reason) = state.store().title_and_fail_reason(id)?;
+    *state.ask() = Some(Ask { why: Why::Fail, id, title, reason: reason.unwrap_or_default() });
+    refresh(&app)
 }
 
 fn finish(app: &AppHandle, state: &App, id: i64, how: fn(&mut Store, i64, i64) -> rusqlite::Result<()>) -> Reply<()> {
@@ -798,7 +832,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if first_run {
         store.set_setting("autostart_prepared", "1")?;
     }
-    app.manage(App { store: Mutex::new(store), alert_session: Mutex::new(None), restarted_session: Mutex::new(restarted), stopped: Mutex::new(None) });
+    app.manage(App { store: Mutex::new(store), alert_session: Mutex::new(None), restarted_session: Mutex::new(restarted), ask: Mutex::new(None) });
 
     main_window(app, show)?;
     if !testing {
@@ -824,7 +858,7 @@ fn main() {
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
             set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks, extend_task,
             answer_return, resume_task, fail_task, record,
-            answer_stop, get_settings, save_settings, toggle_pause
+            answer_reason, ask_fail_reason, get_settings, save_settings, toggle_pause
         ])
         .setup(|app| {
             if let Err(e) = setup(app) {

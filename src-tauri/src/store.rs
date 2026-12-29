@@ -47,12 +47,13 @@ fn worked() -> String {
     format!("(SELECT COALESCE(SUM({SPAN}), 0) FROM sessions s WHERE s.task_id = t.id)")
 }
 
-const LATEST: i64 = 4;
+const LATEST: i64 = 5;
 
 /// 하루 기록의 한 줄
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordRow {
+    pub id: i64,
     pub title: String,
     pub estimate_minutes: i64,
     pub extended_minutes: i64,
@@ -62,6 +63,8 @@ pub struct RecordRow {
     pub worked_seconds: i64,
     pub unanswered_seconds: i64,
     pub finished_at: Option<i64>,
+    /// 못한 이유
+    pub fail_reason: Option<String>,
     /// (시작, 종료, 중단 사유). 진행 중이면 종료가 없다.
     pub spans: Vec<(i64, Option<i64>, Option<String>)>,
     /// 남은 일이면 남은 예상 시간
@@ -171,6 +174,14 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 5 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE tasks ADD COLUMN fail_reason TEXT;
+                 PRAGMA user_version = 5;
+                 COMMIT;",
+            )?;
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(Self { conn })
     }
@@ -265,7 +276,8 @@ impl Store {
                      WHEN status = 'running' AND ?1 < ?4 THEN 'running'
                      WHEN status = 'canceled' THEN 'deleted'
                      ELSE 'left'
-                 END
+                 END,
+                 fail_reason
              FROM x
              WHERE first_start IS NOT NULL
                  OR (status = 'done' AND finish_day >= ?3 AND finish_day < ?4)
@@ -287,6 +299,8 @@ impl Store {
             let id: i64 = r.get(0)?;
             let total: i64 = r.get(5)?;
             let mut row = RecordRow {
+                id,
+                fail_reason: r.get(7)?,
                 title: r.get(1)?,
                 estimate_minutes: r.get(2)?,
                 extended_minutes: r.get(3)?,
@@ -299,6 +313,9 @@ impl Store {
             };
             if row.status != "done" && row.status != "failed" {
                 row.finished_at = None;
+            }
+            if row.status != "failed" {
+                row.fail_reason = None;
             }
             if row.status == "left" || row.status == "running" {
                 row.left_minutes = (row.estimate_minutes + row.extended_minutes - total / 60).max(0);
@@ -411,6 +428,16 @@ impl Store {
         let reason = Some(reason.trim()).filter(|r| !r.is_empty());
         self.conn.execute("UPDATE sessions SET stop_reason = ?2 WHERE id = ?1", params![session_id, reason])?;
         Ok(())
+    }
+
+    pub fn set_fail_reason(&self, id: i64, reason: &str) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET fail_reason = ?2 WHERE id = ?1", params![id, reason.trim()])?;
+        Ok(())
+    }
+
+    /// 할 일 이름과 전에 적은 못한 이유
+    pub fn title_and_fail_reason(&self, id: i64) -> Result<(String, Option<String>)> {
+        self.conn.query_row("SELECT title, fail_reason FROM tasks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
     pub fn complete(&mut self, id: i64, now: i64) -> Result<()> {
@@ -630,6 +657,7 @@ mod tests {
         s.stop(450).unwrap();
         s.complete(3, 500).unwrap();
         s.fail(4, 1100).unwrap();
+        s.set_fail_reason(4, " 시간이 없어서 ").unwrap();
         // 자정을 넘겨 끝낸 일은 시작한 날의 기록이다.
         s.start(1, 900).unwrap();
         s.complete(1, 1300).unwrap();
@@ -637,6 +665,7 @@ mod tests {
         let day = s.record(DAY, 0, 1000, 1500).unwrap();
         let brief: Vec<_> = day.iter().map(|r| (r.title.as_str(), r.status.as_str(), r.worked_seconds)).collect();
         assert_eq!(brief, [("보고서", "done", 500), ("메일", "left", 100), ("시작 없이 완료", "done", 0), ("못한 일", "failed", 0)]);
+        assert_eq!(day[3].fail_reason.as_deref(), Some("시간이 없어서"));
         assert_eq!(day[0].spans, [(100, Some(200), Some("전화 옴".into())), (900, Some(1300), None)]);
         assert_eq!((day[0].finished_at, day[2].finished_at), (Some(1300), Some(500)));
         assert_eq!((day[1].unanswered_seconds, day[1].left_minutes), (50, 89));
@@ -650,6 +679,22 @@ mod tests {
         assert_eq!(s.record(DAY, 0, 1000, 1800).unwrap()[1].status, "left");
         let later = s.record(next, 1000, 2000, 1800).unwrap();
         assert_eq!((later.len(), later[0].status.as_str(), later[0].worked_seconds), (1, "done", 100));
+    }
+
+    #[test]
+    fn task_written_for_tomorrow_appears_on_that_day_only() {
+        let next = "2026-12-29";
+        let s = store();
+        s.add("내일 일", 10, false, next).unwrap();
+        let ids = |v: Vec<Task>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(s.tasks(DAY, 0).unwrap()), [1, 2]);
+        assert!(s.leftovers(DAY, 0).unwrap().is_empty());
+        assert_eq!(s.record(DAY, 0, 1000, 10).unwrap().len(), 2);
+        let tomorrow = s.tasks(next, 0).unwrap();
+        assert!(!tomorrow[0].carried);
+        assert_eq!(ids(tomorrow), [3]);
+        // 그날 앱을 켜지 않았어도 잃어버리지 않는다.
+        assert_eq!(ids(s.leftovers("2026-12-30", 0).unwrap()), [1, 2, 3]);
     }
 
     #[test]
@@ -727,7 +772,7 @@ mod tests {
             assert_eq!(task(&s, 1, 0).title, "어제 적은 일");
         }
         assert!(dir.join("data-v1-backup.db").exists());
-        assert!(!dir.join("data-v4-backup.db").exists());
+        assert!(!dir.join("data-v5-backup.db").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

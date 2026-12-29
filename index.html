@@ -4,18 +4,19 @@
   <body>
     <nav>
       <button type="button" id="tab-tasks">오늘 할 일</button>
+      <button type="button" id="tab-tomorrow">내일 할 일</button>
       <button type="button" id="tab-record">기록</button>
       <button type="button" id="tab-settings">설정</button>
     </nav>
     <p id="problem" role="alert" hidden></p>
-    <main id="page-tasks">
-    <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
     <form id="stopped" novalidate hidden>
       <label for="stop-reason" id="stopped-text"></label>
-      <input id="stop-reason" placeholder="예: 전화가 와서" autocomplete="off" maxlength="200" />
+      <input id="stop-reason" autocomplete="off" maxlength="200" />
       <button class="primary">적기</button>
       <button type="button" id="stop-skip">안 적을래</button>
     </form>
+    <main id="page-tasks">
+    <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
     <section id="carry" hidden></section>
     <section id="proposal" aria-live="polite" hidden></section>
     <ul id="tasks"></ul>
@@ -27,6 +28,18 @@
       <button type="button" id="start-now">바로 시작</button>
     </form>
     <p id="total"></p>
+    </main>
+    <main id="page-tomorrow" hidden>
+      <h1 id="tomorrow-name"></h1>
+      <p id="tomorrow-hint">미리 적어두면 내일 "오늘 할 일"에 자동으로 떠.</p>
+      <ul id="tomorrow-tasks"></ul>
+      <form id="tomorrow-draft" novalidate>
+        <input id="tomorrow-title" placeholder="할 일" aria-label="내일 할 일" autocomplete="off" />
+        <input id="tomorrow-time" class="time" placeholder="40분" aria-label="예상 시간" autocomplete="off" />
+        <label class="must"><input id="tomorrow-must" type="checkbox" />꼭</label>
+        <button>추가</button>
+      </form>
+      <p id="tomorrow-total"></p>
     </main>
     <main id="page-record" hidden>
       <div class="day">

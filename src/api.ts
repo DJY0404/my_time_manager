@@ -26,12 +26,16 @@ export interface View {
   running: Running | null;
   alert: "interval" | "estimate" | "return" | "restart" | null;
   reason: string | null;
-  stopped: { sessionId: number; title: string } | null;
+  ask: { why: "stop" | "fail"; id: number; title: string; reason: string } | null;
+  tomorrowDay: string;
+  tomorrow: Task[];
   snoozed: boolean;
   leftovers: Task[];
   askCarry: boolean;
 }
 export interface RecordRow {
+  id: number;
+  failReason: string | null;
   title: string;
   estimateMinutes: number;
   extendedMinutes: number;
