@@ -2,9 +2,13 @@
 <html lang="ko">
   <head><meta charset="UTF-8" /><title>할 일 시간 알리미</title></head>
   <body>
-    <h1>오늘 할 일</h1>
-    <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
+    <nav>
+      <button type="button" id="tab-tasks">오늘 할 일</button>
+      <button type="button" id="tab-record">기록</button>
+    </nav>
     <p id="problem" role="alert" hidden></p>
+    <main id="page-tasks">
+    <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
     <section id="carry" hidden></section>
     <section id="proposal" aria-live="polite" hidden></section>
     <ul id="tasks"></ul>
@@ -16,6 +20,17 @@
       <button type="button" id="start-now">바로 시작</button>
     </form>
     <p id="total"></p>
+    </main>
+    <main id="page-record" hidden>
+      <div class="day">
+        <button type="button" id="prev-day" aria-label="전날">◀</button>
+        <h1 id="day-name"></h1>
+        <button type="button" id="next-day" aria-label="다음 날">▶</button>
+        <input id="day" type="date" aria-label="날짜 고르기" />
+      </div>
+      <p id="day-total"></p>
+      <ul id="rows"></ul>
+    </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

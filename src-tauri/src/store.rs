@@ -49,6 +49,25 @@ fn worked() -> String {
 
 const LATEST: i64 = 3;
 
+/// 하루 기록의 한 줄
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordRow {
+    pub title: String,
+    pub estimate_minutes: i64,
+    pub extended_minutes: i64,
+    /// done, failed, running, left, deleted
+    pub status: String,
+    /// 그날 시작한 구간의 작업 시간 합
+    pub worked_seconds: i64,
+    pub unanswered_seconds: i64,
+    pub finished_at: Option<i64>,
+    /// (시작, 종료). 진행 중이면 종료가 없다.
+    pub spans: Vec<(i64, Option<i64>)>,
+    /// 남은 일이면 남은 예상 시간
+    pub left_minutes: i64,
+}
+
 const TASK: &str = "t.id, t.title, t.estimate_minutes, t.status, t.must_do, t.carried, t.extended_minutes";
 
 fn read_task(r: &Row) -> Result<Task> {
@@ -218,6 +237,72 @@ impl Store {
         ))?;
         let rows = query.query_map(params![now, day], read_task)?;
         rows.collect()
+    }
+
+    /// day의 기록. from과 to는 그날의 시작과 끝(UTC 초)이다. 자정을 넘긴 구간은 시작한 날에 넣는다.
+    pub fn record(&self, day: &str, from: i64, to: i64, now: i64) -> Result<Vec<RecordRow>> {
+        let mut query = self.conn.prepare(&format!(
+            "WITH x AS (
+                 SELECT t.*, {worked} AS total,
+                     (SELECT MIN(started_at) FROM sessions WHERE task_id = t.id AND started_at >= ?3 AND started_at < ?4) AS first_start,
+                     -- 일하다 끝냈으면 그 구간을 시작한 때를 기준으로 날짜를 정한다.
+                     COALESCE((SELECT MAX(started_at) FROM sessions WHERE task_id = t.id AND ended_at = t.finished_at),
+                              t.finished_at) AS finish_day
+                 FROM tasks t
+             )
+             SELECT id, title, estimate_minutes, extended_minutes, finished_at, total,
+                 CASE
+                     WHEN status = 'done' AND (finish_day IS NULL OR finish_day < ?4) THEN 'done'
+                     WHEN status = 'failed' AND plan_date <= ?2 THEN 'failed'
+                     WHEN status = 'running' AND ?1 < ?4 THEN 'running'
+                     WHEN status = 'canceled' THEN 'deleted'
+                     ELSE 'left'
+                 END
+             FROM x
+             WHERE first_start IS NOT NULL
+                 OR (status = 'done' AND finish_day >= ?3 AND finish_day < ?4)
+                 OR (status = 'done' AND finish_day IS NULL AND plan_date = ?2)
+                 OR (status IN ('failed','planned','running','postponed') AND plan_date = ?2)
+             ORDER BY COALESCE(first_start, CASE WHEN status = 'done' THEN finished_at END, 1 << 60), sort_order",
+            worked = worked()
+        ))?;
+        let mut sessions = self.conn.prepare(&format!(
+            "SELECT s.started_at, s.ended_at, {SPAN},
+                 (SELECT COALESCE(SUM(b.ended_at - b.started_at), 0) FROM breaks b
+                  WHERE b.session_id = s.id AND b.ended_at IS NOT NULL AND b.counted_as_work IS NULL)
+             FROM sessions s WHERE s.task_id = ?2 AND s.started_at >= ?3 AND s.started_at < ?4 ORDER BY s.started_at"
+        ))?;
+        let mut rows = query.query(params![now, day, from, to])?;
+        let mut result = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let total: i64 = r.get(5)?;
+            let mut row = RecordRow {
+                title: r.get(1)?,
+                estimate_minutes: r.get(2)?,
+                extended_minutes: r.get(3)?,
+                finished_at: r.get(4)?,
+                status: r.get(6)?,
+                worked_seconds: 0,
+                unanswered_seconds: 0,
+                spans: Vec::new(),
+                left_minutes: 0,
+            };
+            if row.status != "done" && row.status != "failed" {
+                row.finished_at = None;
+            }
+            if row.status == "left" || row.status == "running" {
+                row.left_minutes = (row.estimate_minutes + row.extended_minutes - total / 60).max(0);
+            }
+            let mut spans = sessions.query(params![now, id, from, to])?;
+            while let Some(s) = spans.next()? {
+                row.spans.push((s.get(0)?, s.get(1)?));
+                row.worked_seconds += s.get::<_, i64>(2)?;
+                row.unanswered_seconds += s.get::<_, i64>(3)?;
+            }
+            result.push(row);
+        }
+        Ok(result)
     }
 
     /// 고른 일만 오늘로 가져온다. 고르지 않은 일은 그대로 남아 다음 날 다시 묻는다.
@@ -511,6 +596,52 @@ mod tests {
         assert_eq!(task(&s, 1, 9999).worked_seconds, 0);
         s.start(1, 3000).unwrap();
         assert_eq!(s.running(3100).unwrap().unwrap().away_since, None);
+    }
+
+    #[test]
+    fn record_shows_times_and_status_of_each_day() {
+        // 하루를 1000초로 줄여서 본다. 28일은 0~1000, 29일은 1000~2000.
+        let next = "2026-12-29";
+        let mut s = store();
+        s.add("시작 없이 완료", 10, false, DAY).unwrap();
+        s.add("못한 일", 10, false, DAY).unwrap();
+        s.start(1, 100).unwrap();
+        s.stop(200).unwrap();
+        s.start(2, 300).unwrap();
+        s.leave(2, 350).unwrap();
+        s.come_back(2, 400).unwrap();
+        s.stop(450).unwrap();
+        s.complete(3, 500).unwrap();
+        s.fail(4, 1100).unwrap();
+        // 자정을 넘겨 끝낸 일은 시작한 날의 기록이다.
+        s.start(1, 900).unwrap();
+        s.complete(1, 1300).unwrap();
+
+        let day = s.record(DAY, 0, 1000, 1500).unwrap();
+        let brief: Vec<_> = day.iter().map(|r| (r.title.as_str(), r.status.as_str(), r.worked_seconds)).collect();
+        assert_eq!(brief, [("보고서", "done", 500), ("메일", "left", 100), ("시작 없이 완료", "done", 0), ("못한 일", "failed", 0)]);
+        assert_eq!(day[0].spans, [(100, Some(200)), (900, Some(1300))]);
+        assert_eq!((day[0].finished_at, day[2].finished_at), (Some(1300), Some(500)));
+        assert_eq!((day[1].unanswered_seconds, day[1].left_minutes), (50, 89));
+        assert!(s.record(next, 1000, 2000, 1500).unwrap().is_empty());
+
+        // 다음 날로 가져와 끝내면 28일에는 '남음', 29일에는 '완료'로 보인다.
+        s.carry(&[2], next).unwrap();
+        s.start(2, 1600).unwrap();
+        assert_eq!(s.record(next, 1000, 2000, 1700).unwrap()[0].status, "running");
+        s.complete(2, 1700).unwrap();
+        assert_eq!(s.record(DAY, 0, 1000, 1800).unwrap()[1].status, "left");
+        let later = s.record(next, 1000, 2000, 1800).unwrap();
+        assert_eq!((later.len(), later[0].status.as_str(), later[0].worked_seconds), (1, "done", 100));
+    }
+
+    #[test]
+    fn done_before_v3_without_a_time_shows_on_its_planned_day() {
+        let mut s = store();
+        s.complete(1, 500).unwrap();
+        s.conn.execute("UPDATE tasks SET finished_at = NULL", []).unwrap();
+        let row = &s.record(DAY, 0, 1000, 5000).unwrap()[0];
+        assert_eq!((row.status.as_str(), row.finished_at), ("done", None));
     }
 
     #[test]

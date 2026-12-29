@@ -12,7 +12,7 @@ use presence::Change;
 use serde::Serialize;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use store::{Running, Store, Task};
+use store::{RecordRow, Running, Store, Task};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -125,6 +125,12 @@ fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         win::show_with_focus(&w);
     }
+}
+
+/// page: tasks 또는 record
+fn open_page(app: &AppHandle, page: &str) {
+    let _ = app.emit("show", page);
+    show_main(app);
 }
 
 fn show_quietly(app: &AppHandle, label: &str) {
@@ -269,18 +275,59 @@ fn stop_task(app: AppHandle, state: State<App>) -> Reply<()> {
 
 #[tauri::command]
 fn complete_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
-    let next = {
+    finish(&app, &state, id, Store::complete)
+}
+
+#[tauri::command]
+fn fail_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    finish(&app, &state, id, Store::fail)
+}
+
+fn finish(app: &AppHandle, state: &App, id: i64, how: fn(&mut Store, i64, i64) -> rusqlite::Result<()>) -> Reply<()> {
+    let (was_running, was_today, open) = {
         let mut store = state.store();
         let was_running = store.running(now())?.is_some_and(|r| r.task_id == id);
-        store.complete(id, now())?;
-        was_running
+        how(&mut store, id, now())?;
+        let tasks = store.tasks(&today(), now())?;
+        let open = tasks.iter().any(|t| t.status == "planned" || t.status == "running");
+        (was_running, tasks.iter().any(|t| t.id == id), open)
     };
-    refresh(&app)?;
-    // 하던 일이 끝났으면 다음 일을 제안하는 창을 띄운다.
-    if next {
-        show_quietly(&app, "main");
+    refresh(app)?;
+    // 다 끝났으면 오늘 기록을, 남았으면 다음 일 제안을 보여준다.
+    if was_today && !open {
+        let _ = app.emit("show", "record");
+    } else if was_running {
+        let _ = app.emit("show", "tasks");
+    }
+    if was_running {
+        show_quietly(app, "main");
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    day: String,
+    today: String,
+    rows: Vec<RecordRow>,
+}
+
+/// day가 없거나 잘못됐거나 앞날이면 오늘 기록을 보여준다.
+#[tauri::command]
+fn record(state: State<App>, day: Option<String>) -> Reply<Record> {
+    let today = chrono::Local::now().date_naive();
+    let day = day.and_then(|d| d.parse::<chrono::NaiveDate>().ok()).filter(|d| *d < today).unwrap_or(today);
+    let (from, to) = (midnight(day), midnight(day + chrono::Days::new(1)));
+    let name = day.to_string();
+    let rows = state.store().record(&name, from, to, now())?;
+    Ok(Record { rows, day: name, today: today.to_string() })
+}
+
+/// 그날 0시(현지 시각)의 UTC 초
+fn midnight(day: chrono::NaiveDate) -> i64 {
+    let start = day.and_time(chrono::NaiveTime::MIN);
+    start.and_local_timezone(chrono::Local).earliest().map_or_else(|| start.and_utc().timestamp(), |t| t.timestamp())
 }
 
 #[tauri::command]
@@ -417,6 +464,9 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
         let _ = app.emit("changed", ());
     }
     if let Some(label) = show {
+        if label == "main" {
+            let _ = app.emit("show", "tasks");
+        }
         show_quietly(app, label);
     }
 
@@ -543,15 +593,17 @@ fn small_window(app: &tauri::App, label: &str, title: &str, w: f64, h: f64) -> t
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "오늘 할 일", true, None::<&str>)?;
+    let record = MenuItem::with_id(app, "record", "오늘 기록", true, None::<&str>)?;
     let mini = MenuItem::with_id(app, "mini", "시간 창 보이기/숨기기", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
     TrayIconBuilder::with_id("tray")
         .icon(app.default_window_icon().expect("icon").clone())
         .tooltip("할 일 시간 알리미")
-        .menu(&Menu::with_items(app, &[&open, &mini, &quit])?)
+        .menu(&Menu::with_items(app, &[&open, &record, &mini, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
-            "open" => show_main(app),
+            "open" => open_page(app, "tasks"),
+            "record" => open_page(app, "record"),
             "mini" => toggle_mini(app),
             "quit" => {
                 let _ = app.state::<App>().store().set_setting("last_seen", &now().to_string());
@@ -616,7 +668,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
             set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks, extend_task,
-            answer_return, resume_task
+            answer_return, resume_task, fail_task, record
         ])
         .setup(|app| {
             if let Err(e) = setup(app) {

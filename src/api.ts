@@ -4,7 +4,7 @@ export interface Task {
   id: number;
   title: string;
   estimateMinutes: number;
-  status: "planned" | "running" | "done";
+  status: "planned" | "running" | "done" | "failed";
   workedSeconds: number;
   mustDo: boolean;
   carried: boolean;
@@ -29,6 +29,22 @@ export interface View {
   snoozed: boolean;
   leftovers: Task[];
   askCarry: boolean;
+}
+export interface RecordRow {
+  title: string;
+  estimateMinutes: number;
+  extendedMinutes: number;
+  status: "done" | "failed" | "running" | "left" | "deleted";
+  workedSeconds: number;
+  unansweredSeconds: number;
+  finishedAt: number | null;
+  spans: [number, number | null][];
+  leftMinutes: number;
+}
+export interface DayRecord {
+  day: string;
+  today: string;
+  rows: RecordRow[];
 }
 export interface Problem {
   field: "title" | "time" | "save";

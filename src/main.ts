@@ -2,6 +2,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { clockText, getView, minutesText, showProblem, type Problem, type Task, type View } from "./api";
+import { renderRecord, showToday } from "./record";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const list = $<HTMLUListElement>("#tasks");
@@ -77,7 +78,10 @@ function paintCarry({ leftovers, askCarry, running }: View): boolean {
     const check = Object.assign(document.createElement("input"), { type: "checkbox", checked: !unchecked.has(t.id) });
     check.addEventListener("change", () => (check.checked ? unchecked.delete(t.id) : unchecked.add(t.id)));
     label.append(check, `${t.title} (${minutesText(t.estimateMinutes)})`);
-    return label;
+    const line = document.createElement("div");
+    line.className = "leftover";
+    line.append(label, button("못했음", () => run("fail_task", { id: t.id })));
+    return line;
   });
   const carry = async (ids: number[]) => {
     if (await run("carry_tasks", { ids })) carryOpen = false;
@@ -98,7 +102,10 @@ function paintProposal({ tasks, running, reason, snoozed }: View, asking: boolea
   const first = planned[0];
   proposal.hidden = asking || running !== null || (!first && !tasks.length);
   if (proposal.hidden) return;
-  if (!first) return say("오늘 할 일을 다 끝냈어!");
+  if (!first) {
+    const text = tasks.some((t) => t.status === "failed") ? "오늘 할 일은 여기까지야." : "오늘 할 일을 다 끝냈어!";
+    return say(text, button("오늘 기록 보기", () => open("record")));
+  }
   if (snoozed) return say("10분 뒤에 다시 물어볼게.", button("지금 정하기", () => run("ask_now")));
 
   dropping = dropping.filter((id) => planned.some((t) => t.id === id));
@@ -223,12 +230,14 @@ function taskRow(task: Task): HTMLLIElement {
   row.append(title, time);
   if (task.status === "planned") row.append(button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "primary" : ""));
   if (task.status === "running") row.append(button("중단", () => run("stop_task")));
-  if (task.status !== "done") {
+  if (task.status === "failed") row.append(Object.assign(document.createElement("span"), { className: "badge failed", textContent: "못했음" }));
+  if (task.status === "planned" || task.status === "running") {
     const must = button("꼭", () => run("set_must", { id: task.id, must: !task.mustDo }), task.mustDo ? "must on" : "must");
     must.title = "오늘 꼭 해야 하는 일";
     must.ariaPressed = String(task.mustDo);
     row.append(must);
     row.append(button("완료", () => run("complete_task", { id: task.id })));
+    row.append(button("못했음", () => run("fail_task", { id: task.id })));
     row.append(button("수정", () => { editing = task.id; void render(); }));
   }
   row.append(button("삭제", () => confirm(`"${task.title}" 삭제할까?`) && run("delete_task", { id: task.id })));
@@ -260,7 +269,7 @@ async function render(): Promise<void> {
     );
     paintTimes(tasks);
     $("#hint").hidden = tasks.length > 0;
-    const open = tasks.filter((t) => t.status !== "done");
+    const open = tasks.filter((t) => t.status === "planned" || t.status === "running");
     const left = open.reduce((sum, t) => sum + Math.max(0, t.estimateMinutes + t.extendedMinutes - Math.floor(t.workedSeconds / 60)), 0);
     $("#total").textContent = `예상 시간 합계: ${minutesText(tasks.reduce((sum, t) => sum + t.estimateMinutes, 0))} · 남은 일 ${open.length}개, ${minutesText(left)}`;
   } catch (e) {
@@ -280,7 +289,26 @@ draft.addEventListener("submit", (e) => {
 });
 $("#start-now").addEventListener("click", () => add(true));
 
-void listen("changed", render);
+type Page = "tasks" | "record";
+function open(page: Page): void {
+  for (const name of ["tasks", "record"] as const) {
+    $(`#page-${name}`).hidden = name !== page;
+    $(`#tab-${name}`).ariaCurrent = name === page ? "page" : null;
+  }
+  if (page === "record") {
+    showToday();
+    void renderRecord();
+  }
+}
+$("#tab-tasks").addEventListener("click", () => open("tasks"));
+$("#tab-record").addEventListener("click", () => open("record"));
+open("tasks");
+
+void listen<Page>("show", (e) => open(e.payload));
+void listen("changed", () => {
+  void render();
+  if (!$("#page-record").hidden) void renderRecord();
+});
 void listen<string>("problem", (e) => showProblem(e.payload));
 setInterval(async () => {
   if (!document.hidden) paintTimes((await getView().catch(() => ({ tasks: [] }))).tasks);
