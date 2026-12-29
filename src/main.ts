@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { clockText, getView, minutesText, showProblem, type Problem, type Task, type View } from "./api";
 import { renderRecord, showToday } from "./record";
+import { renderPause, renderSettings } from "./settings";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const list = $<HTMLUListElement>("#tasks");
@@ -59,6 +60,26 @@ function say(text: string, ...buttons: HTMLButtonElement[]): void {
   row.append(...buttons);
   proposal.replaceChildren(line, row);
 }
+
+const stopForm = $<HTMLFormElement>("#stopped");
+const stopReason = $<HTMLInputElement>("#stop-reason");
+let stoppedSession: number | null = null;
+
+/** 중단 사유 칸. 다른 변화로 다시 그려도 적던 글은 그대로 둔다. */
+function paintStopped({ stopped }: View): void {
+  stopForm.hidden = stopped === null;
+  if (stopped && stopped.sessionId !== stoppedSession) {
+    stopReason.value = "";
+    $("#stopped-text").textContent = `"${stopped.title}" 중단했어. 왜 멈췄는지 적어둘래? 안 적어도 돼.`;
+  }
+  stoppedSession = stopped?.sessionId ?? null;
+}
+const answerStop = (reason: string) => run("answer_stop", { sessionId: stoppedSession, reason });
+stopForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void answerStop(stopReason.value);
+});
+$("#stop-skip").addEventListener("click", () => answerStop(""));
 
 /** 지난 일을 오늘로 가져올지 묻는다. 묻는 중이면 true. */
 function paintCarry({ leftovers, askCarry, running }: View): boolean {
@@ -229,7 +250,11 @@ function taskRow(task: Task): HTMLLIElement {
   if (task.status === "planned") row.append(handle(row, task));
   row.append(title, time);
   if (task.status === "planned") row.append(button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "primary" : ""));
-  if (task.status === "running") row.append(button("중단", () => run("stop_task")));
+  if (task.status === "running") row.append(button("중단", async () => {
+    if (!(await run("stop_task"))) return;
+    await render();
+    stopReason.focus();
+  }));
   if (task.status === "failed") row.append(Object.assign(document.createElement("span"), { className: "badge failed", textContent: "못했음" }));
   if (task.status === "planned" || task.status === "running") {
     const must = button("꼭", () => run("set_must", { id: task.id, must: !task.mustDo }), task.mustDo ? "must on" : "must");
@@ -256,6 +281,7 @@ async function render(): Promise<void> {
   try {
     const view = await getView();
     const { tasks } = view;
+    paintStopped(view);
     paintProposal(view, paintCarry(view));
     // 고치는 중인 줄은 다른 변화가 있어도 적던 내용을 지키기 위해 그대로 둔다.
     const kept = editing === null ? null : list.querySelector<HTMLLIElement>(`li[data-editing="${editing}"]`);
@@ -289,9 +315,9 @@ draft.addEventListener("submit", (e) => {
 });
 $("#start-now").addEventListener("click", () => add(true));
 
-type Page = "tasks" | "record";
+type Page = "tasks" | "record" | "settings";
 function open(page: Page): void {
-  for (const name of ["tasks", "record"] as const) {
+  for (const name of ["tasks", "record", "settings"] as const) {
     $(`#page-${name}`).hidden = name !== page;
     $(`#tab-${name}`).ariaCurrent = name === page ? "page" : null;
   }
@@ -299,15 +325,18 @@ function open(page: Page): void {
     showToday();
     void renderRecord();
   }
+  if (page === "settings") void renderSettings();
 }
 $("#tab-tasks").addEventListener("click", () => open("tasks"));
 $("#tab-record").addEventListener("click", () => open("record"));
+$("#tab-settings").addEventListener("click", () => open("settings"));
 open("tasks");
 
 void listen<Page>("show", (e) => open(e.payload));
 void listen("changed", () => {
   void render();
   if (!$("#page-record").hidden) void renderRecord();
+  if (!$("#page-settings").hidden) void renderPause();
 });
 void listen<string>("problem", (e) => showProblem(e.payload));
 setInterval(async () => {

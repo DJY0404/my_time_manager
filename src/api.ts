@@ -26,6 +26,7 @@ export interface View {
   running: Running | null;
   alert: "interval" | "estimate" | "return" | "restart" | null;
   reason: string | null;
+  stopped: { sessionId: number; title: string } | null;
   snoozed: boolean;
   leftovers: Task[];
   askCarry: boolean;
@@ -38,7 +39,7 @@ export interface RecordRow {
   workedSeconds: number;
   unansweredSeconds: number;
   finishedAt: number | null;
-  spans: [number, number | null][];
+  spans: [number, number | null, string | null][];
   leftMinutes: number;
 }
 export interface DayRecord {
@@ -47,8 +48,18 @@ export interface DayRecord {
   rows: RecordRow[];
 }
 export interface Problem {
-  field: "title" | "time" | "save";
+  field: "title" | "time" | "save" | "settings";
   message: string;
+}
+
+export interface SettingsView {
+  alertMinutes: number;
+  awayMinutes: number;
+  quietOn: boolean;
+  quietStart: string;
+  quietEnd: string;
+  autostart: boolean;
+  pausedUntil: number | null;
 }
 
 export const getView = () => invoke<View>("view");

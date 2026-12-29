@@ -5,10 +5,17 @@
     <nav>
       <button type="button" id="tab-tasks">오늘 할 일</button>
       <button type="button" id="tab-record">기록</button>
+      <button type="button" id="tab-settings">설정</button>
     </nav>
     <p id="problem" role="alert" hidden></p>
     <main id="page-tasks">
     <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
+    <form id="stopped" novalidate hidden>
+      <label for="stop-reason" id="stopped-text"></label>
+      <input id="stop-reason" placeholder="예: 전화가 와서" autocomplete="off" maxlength="200" />
+      <button class="primary">적기</button>
+      <button type="button" id="stop-skip">안 적을래</button>
+    </form>
     <section id="carry" hidden></section>
     <section id="proposal" aria-live="polite" hidden></section>
     <ul id="tasks"></ul>
@@ -30,6 +37,18 @@
       </div>
       <p id="day-total"></p>
       <ul id="rows"></ul>
+    </main>
+    <main id="page-settings" hidden>
+      <form id="settings" novalidate>
+        <label>알림 간격 <span><input id="alert-minutes" type="number" min="1" max="480" /> 분</span></label>
+        <label>자리 비움 기준 <span><input id="away-minutes" type="number" min="1" max="120" /> 분 동안 입력이 없으면</span></label>
+        <label>조용한 시간대 <span><input id="quiet-on" type="checkbox" /> 이 시간에는 알리지 않기</span></label>
+        <div class="times"><input id="quiet-start" type="time" aria-label="조용한 시간 시작" /> ~ <input id="quiet-end" type="time" aria-label="조용한 시간 끝" /></div>
+        <label>자동 실행 <span><input id="autostart" type="checkbox" /> 윈도우를 켜면 같이 켜기</span></label>
+        <div class="save"><button class="primary">저장</button> <span id="settings-saved" role="status" hidden>저장했어.</span></div>
+      </form>
+      <p id="pause-text"></p>
+      <button type="button" id="pause"></button>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

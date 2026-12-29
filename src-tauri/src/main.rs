@@ -4,22 +4,27 @@ mod alarm;
 mod duration;
 mod order;
 mod presence;
+mod settings;
 mod store;
 mod win;
 
 use alarm::Kind;
 use presence::Change;
 use serde::Serialize;
+use settings::Settings;
+use chrono::Timelike;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use store::{RecordRow, Running, Store, Task};
 use tauri::menu::{Menu, MenuItem};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
-const DEFAULT_ALERT_MINUTES: i64 = 30;
 const SNOOZE_SECONDS: i64 = 10 * 60;
-const AWAY_SECONDS: i64 = 5 * 60;
+const PAUSE_SECONDS: i64 = 60 * 60;
+/// 윈도우를 켤 때 자동으로 실행됐다는 표시
+const AUTOSTART_ARG: &str = "--autostart";
 
 struct App {
     store: Mutex<Store>,
@@ -27,10 +32,22 @@ struct App {
     alert_session: Mutex<Option<(i64, Kind)>>,
     /// 꺼졌다 켜져서 이어할지 물어야 하는 작업 구간의 id
     restarted_session: Mutex<Option<i64>>,
-    alert_minutes: i64,
+    /// 방금 중단해서 사유를 물어볼 작업 구간
+    stopped: Mutex<Option<Stopped>>,
+}
+
+/// 중단한 구간의 id와 할 일 이름
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Stopped {
+    session_id: i64,
+    title: String,
 }
 
 impl App {
+    fn stopped(&self) -> MutexGuard<'_, Option<Stopped>> {
+        self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -49,6 +66,7 @@ struct View {
     tasks: Vec<Task>,
     running: Option<Running>,
     alert: Option<Kind>,
+    stopped: Option<Stopped>,
     /// 맨 앞에 제안한 일의 이유
     reason: Option<&'static str>,
     /// "나중에"를 눌러 다시 묻기를 기다리는 중
@@ -127,7 +145,7 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-/// page: tasks 또는 record
+/// page: tasks, record, settings
 fn open_page(app: &AppHandle, page: &str) {
     let _ = app.emit("show", page);
     show_main(app);
@@ -149,6 +167,7 @@ fn view(state: State<App>) -> Reply<View> {
         reason: tasks.iter().find(|t| t.status == "planned").map(|t| order::reason(t, ordered)),
         running: store.running(now)?,
         alert: state.alert().map(|(_, kind)| kind),
+        stopped: state.stopped().clone(),
         leftovers: store.leftovers(&today(), now)?,
         ask_carry: store.setting("carry_asked_day")?.as_deref() != Some(today().as_str()),
         snoozed: snooze_until(&store)?.is_some_and(|at| now < at),
@@ -257,6 +276,7 @@ fn delete_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
 
 #[tauri::command]
 fn start_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    *state.stopped() = None;
     {
         let mut store = state.store();
         store.start(id, now())?;
@@ -269,7 +289,101 @@ fn start_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
 
 #[tauri::command]
 fn stop_task(app: AppHandle, state: State<App>) -> Reply<()> {
-    state.store().stop(now())?;
+    let stopped = {
+        let mut store = state.store();
+        let running = store.running(now())?;
+        store.stop(now())?;
+        running.map(|r| Stopped { session_id: r.session_id, title: r.title })
+    };
+    if stopped.is_none() {
+        return refresh(&app);
+    }
+    // 알림 창은 입력을 받지 않으므로 중단 사유는 할 일 창에서 묻는다.
+    *state.stopped() = stopped;
+    refresh(&app)?;
+    let _ = app.emit("show", "tasks");
+    show_quietly(&app, "main");
+    Ok(())
+}
+
+/// 중단 사유를 적는다. 비어 있으면 묻는 칸만 닫는다.
+#[tauri::command]
+fn answer_stop(app: AppHandle, state: State<App>, session_id: i64, reason: String) -> Reply<()> {
+    if !reason.trim().is_empty() {
+        state.store().set_stop_reason(session_id, &reason)?;
+    }
+    *state.stopped() = None;
+    refresh(&app)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    #[serde(flatten)]
+    settings: Settings,
+    autostart: bool,
+    paused_until: Option<i64>,
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle, state: State<App>) -> Reply<SettingsView> {
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    let store = state.store();
+    Ok(SettingsView { settings: Settings::load(&store)?, autostart, paused_until: paused_until(&store)? })
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<App>, settings: Settings, autostart: bool) -> Reply<()> {
+    settings.check().map_err(|m| Problem { field: "settings", message: m.into() })?;
+    {
+        let store = state.store();
+        let before = Settings::load(&store)?;
+        settings.save(&store)?;
+        // 간격이 바뀌면 횟수도 새 간격으로 다시 센다. 그러지 않으면 바로 울리거나 한참 안 울린다.
+        if let (true, Some(r)) = (before.alert_minutes != settings.alert_minutes, store.running(now())?) {
+            store.set_notified(r.session_id, alarm::passed(r.session_seconds, settings.alert_minutes))?;
+        }
+    }
+    set_autostart(&app, autostart)
+        .map_err(|e| Problem { field: "settings", message: format!("자동 실행을 바꾸지 못했어: {e}") })
+}
+
+fn set_autostart(app: &AppHandle, on: bool) -> Result<(), tauri_plugin_autostart::Error> {
+    let auto = app.autolaunch();
+    if on {
+        auto.enable()
+    } else if auto.is_enabled()? {
+        auto.disable()
+    } else {
+        Ok(())
+    }
+}
+
+/// 처음 켰을 때 자동 실행을 켠다. 그 뒤에는 사용자가 정한 대로 두고, 켜져 있으면 실행 파일 위치만 맞춘다.
+fn prepare_autostart(app: &AppHandle, first_run: bool) {
+    let on = first_run || app.autolaunch().is_enabled().unwrap_or(false);
+    if on {
+        let _ = set_autostart(app, true);
+    }
+}
+
+fn paused_until(store: &Store) -> Reply<Option<i64>> {
+    let until = store.setting("paused_until")?.and_then(|v| v.parse::<i64>().ok());
+    Ok(until.filter(|at| now() < *at))
+}
+
+/// 알림을 1시간 멈추거나, 멈춰 있으면 다시 켠다.
+#[tauri::command]
+fn toggle_pause(app: AppHandle, state: State<App>) -> Reply<()> {
+    let paused = {
+        let store = state.store();
+        let paused = paused_until(&store)?.is_none();
+        store.set_setting("paused_until", &if paused { (now() + PAUSE_SECONDS).to_string() } else { String::new() })?;
+        paused
+    };
+    if paused {
+        dismiss_alert(app.clone(), app.state());
+    }
     refresh(&app)
 }
 
@@ -358,7 +472,7 @@ fn answer_return(app: AppHandle, state: State<App>, worked: bool) -> Reply<()> {
             // 비운 시간이 한꺼번에 더해지면서 밀린 30분 알림이 바로 뜨지 않게 한다.
             if worked {
                 let total = store.running(now())?.map_or(0, |r| r.session_seconds);
-                let count = alarm::passed(total, state.alert_minutes).max(store.notified(r.session_id)?);
+                let count = alarm::passed(total, Settings::load(&store)?.alert_minutes).max(store.notified(r.session_id)?);
                 store.set_notified(r.session_id, count)?;
             }
         }
@@ -381,6 +495,17 @@ fn hide_mini(app: AppHandle) {
 struct Clock {
     last_check: i64,
     last_saved: i64,
+    pause_label: String,
+}
+
+/// 트레이 메뉴의 "알림 1시간 멈추기"
+struct PauseItem(MenuItem<tauri::Wry>);
+
+fn pause_text(until: Option<i64>) -> String {
+    match until.and_then(|at| chrono::DateTime::from_timestamp(at, 0)) {
+        Some(at) => format!("알림 다시 켜기 ({}까지 멈춤)", at.with_timezone(&chrono::Local).format("%H:%M")),
+        None => "알림 1시간 멈추기".into(),
+    }
 }
 
 /// 1초마다: 자리를 비웠는지, 알릴 때가 됐는지, 날짜가 바뀌었는지, 작은 창이 옮겨졌는지 본다.
@@ -390,13 +515,21 @@ struct Clock {
 fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
     let state = app.state::<App>();
     let (now, idle, fullscreen) = (now(), idle_seconds(), win::fullscreen());
+    let local = chrono::Local::now().time();
+    let minute = i64::from(local.hour() * 60 + local.minute());
+    let pause_label;
     let mut changed = false;
     let mut close_alert = false;
     let mut show = None;
     {
         let store = state.store();
+        let settings = Settings::load(&store)?;
+        let paused = paused_until(&store)?;
+        pause_label = pause_text(paused);
+        // 전체 화면, 알림 멈추기, 조용한 시간대에는 알림을 미룬다.
+        let muted = fullscreen || paused.is_some() || settings.quiet_at(minute);
         if let Some(r) = store.running(now)? {
-            let change = presence::observe(now, clock.last_check, idle, r.away_since, AWAY_SECONDS);
+            let change = presence::observe(now, clock.last_check, idle, r.away_since, settings.away_minutes * 60);
             changed = change.is_some();
             match change {
                 Some(Change::Left { at }) => store.leave(r.session_id, at)?,
@@ -415,7 +548,7 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
         }
 
         if let Some(r) = store.running(now)? {
-            let due = alarm::due(r.session_seconds, state.alert_minutes, store.notified(r.session_id)?);
+            let due = alarm::due(r.session_seconds, settings.alert_minutes, store.notified(r.session_id)?);
             let facts = alarm::Facts {
                 away: r.away_since.is_some(),
                 restarted: *state.restarted() == Some(r.session_id),
@@ -431,8 +564,8 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
                     close_alert = open.is_some();
                     *alert = None;
                 }
-                // 전체 화면이면 미룬다. 기록을 남기지 않으므로 끝나면 한 번 띄운다.
-                Some(_) if fullscreen => {}
+                // 미룬 알림은 기록을 남기지 않으므로 끝나면 한 번 띄운다.
+                Some(_) if muted => {}
                 Some(kind) => {
                     if let (Some(count), Kind::Interval | Kind::Estimate) = (due, kind) {
                         store.set_notified(r.session_id, count)?;
@@ -443,8 +576,8 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
                     }
                 }
             }
-        } else if fullscreen {
-            // 전체 화면이 끝난 뒤에 묻는다.
+        } else if muted {
+            // 미뤘다가 끝난 뒤에 묻는다.
         } else if store.setting("last_day")?.as_deref() != Some(today().as_str()) {
             // 일하는 도중에는 묻지 않고, 그 일이 끝난 뒤 새 날의 입력 창을 띄운다.
             store.set_setting("last_day", &today())?;
@@ -456,6 +589,10 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
         }
     }
     clock.last_check = now;
+    if clock.pause_label != pause_label {
+        let _ = app.state::<PauseItem>().0.set_text(&pause_label);
+        clock.pause_label = pause_label;
+    }
 
     if close_alert {
         hide(app, "alert");
@@ -493,7 +630,7 @@ fn idle_seconds() -> i64 {
 fn run_clock(app: AppHandle) {
     std::thread::spawn(move || {
         let mut failing = false;
-        let mut clock = Clock { last_check: now(), last_saved: 0 };
+        let mut clock = Clock { last_check: now(), last_saved: 0, pause_label: String::new() };
         loop {
             std::thread::sleep(Duration::from_secs(1));
             match tick(&app, &mut clock) {
@@ -561,13 +698,14 @@ fn corner(window: &WebviewWindow, bottom: bool) -> tauri::Result<()> {
 }
 
 /// 강제 종료 직후에는 화면 엔진이 아직 정리 중이라 "사용 중" 오류가 날 수 있어 잠시 다시 시도한다.
-fn main_window(app: &tauri::App) -> tauri::Result<WebviewWindow> {
+fn main_window(app: &tauri::App, show: bool) -> tauri::Result<WebviewWindow> {
     let mut tries = 0;
     loop {
         let result = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("할 일 시간 알리미")
             .inner_size(560.0, 640.0)
             .min_inner_size(440.0, 360.0)
+            .visible(show)
             .build();
         if result.is_ok() || tries == 20 {
             return result;
@@ -595,15 +733,25 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "오늘 할 일", true, None::<&str>)?;
     let record = MenuItem::with_id(app, "record", "오늘 기록", true, None::<&str>)?;
     let mini = MenuItem::with_id(app, "mini", "시간 창 보이기/숨기기", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", pause_text(None), true, None::<&str>)?;
+    app.manage(PauseItem(pause.clone()));
+    let settings = MenuItem::with_id(app, "settings", "설정", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
     TrayIconBuilder::with_id("tray")
         .icon(app.default_window_icon().expect("icon").clone())
         .tooltip("할 일 시간 알리미")
-        .menu(&Menu::with_items(app, &[&open, &record, &mini, &quit])?)
+        .menu(&Menu::with_items(app, &[&open, &record, &mini, &pause, &settings, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
             "open" => open_page(app, "tasks"),
             "record" => open_page(app, "record"),
+            "settings" => open_page(app, "settings"),
+            "pause" => {
+                if let Err(problem) = toggle_pause(app.clone(), app.state()) {
+                    let _ = app.emit("problem", &problem.message);
+                    show_main(app);
+                }
+            }
             "mini" => toggle_mini(app),
             "quit" => {
                 let _ = app.state::<App>().store().set_setting("last_seen", &now().to_string());
@@ -631,25 +779,31 @@ fn toggle_mini(app: &AppHandle) {
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    // MTM_DATA_DIR, MTM_ALERT_MINUTES 는 시험할 때만 쓴다.
+    // MTM_DATA_DIR 은 시험할 때만 쓴다.
+    let testing = std::env::var_os("MTM_DATA_DIR").is_some();
     let dir = match std::env::var_os("MTM_DATA_DIR") {
         Some(dir) => dir.into(),
         None => app.path().app_data_dir()?,
     };
     std::fs::create_dir_all(&dir)?;
     let store = Store::open(&dir.join("data.db"))?;
-    let alert_minutes = std::env::var("MTM_ALERT_MINUTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|m| *m > 0)
-        .unwrap_or(DEFAULT_ALERT_MINUTES);
     let restarted = recover(&store).map_err(|p| p.message)?;
     let working = store.running(now())?.is_some();
     let mini_position = store.setting("mini_position")?;
+    // 자동으로 켜졌을 때는 그날 처음이 아니면 트레이에만 둔다.
+    let new_day = store.setting("last_day")?.as_deref() != Some(today().as_str());
+    let show = new_day || !std::env::args().any(|a| a == AUTOSTART_ARG);
     store.set_setting("last_day", &today())?;
-    app.manage(App { store: Mutex::new(store), alert_session: Mutex::new(None), restarted_session: Mutex::new(restarted), alert_minutes });
+    let first_run = !testing && store.setting("autostart_prepared")?.is_none();
+    if first_run {
+        store.set_setting("autostart_prepared", "1")?;
+    }
+    app.manage(App { store: Mutex::new(store), alert_session: Mutex::new(None), restarted_session: Mutex::new(restarted), stopped: Mutex::new(None) });
 
-    main_window(app)?;
+    main_window(app, show)?;
+    if !testing {
+        prepare_autostart(app.handle(), first_run);
+    }
     let mini = small_window(app, "mini", "경과 시간", 250.0, 76.0)?;
     place_mini(&mini, mini_position)?;
     let alert = small_window(app, "alert", "알림", 360.0, 150.0)?;
@@ -665,10 +819,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         .invoke_handler(tauri::generate_handler![
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
             set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks, extend_task,
-            answer_return, resume_task, fail_task, record
+            answer_return, resume_task, fail_task, record,
+            answer_stop, get_settings, save_settings, toggle_pause
         ])
         .setup(|app| {
             if let Err(e) = setup(app) {

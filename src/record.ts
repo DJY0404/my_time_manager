@@ -27,7 +27,7 @@ function rowView(row: RecordRow): HTMLLIElement {
   li.append(line("title", row.title), line(`badge ${row.status}`, when + labels[row.status]));
   const estimate = `예상 ${minutesText(row.estimateMinutes)}${row.extendedMinutes ? ` (+${minutesText(row.extendedMinutes)})` : ""}`;
   li.append(line("detail", row.spans.length ? `${estimate} · 실제 ${minutes(row.workedSeconds)}` : `${estimate} · 시간 기록 없음`));
-  if (row.spans.length) li.append(line("detail", row.spans.map(([a, b]) => `${clock(a)} ~ ${b === null ? "지금" : clock(b)}`).join(", ")));
+  if (row.spans.length) li.append(line("detail", row.spans.map(([a, b, why]) => `${clock(a)} ~ ${b === null ? "지금" : clock(b)}${why ? ` (중단: ${why})` : ""}`).join(", ")));
   if (row.unansweredSeconds >= 30) li.append(line("detail", `자리 비움 ${minutes(row.unansweredSeconds)}은 답이 없어서 쉰 시간으로 계산했어`));
   return li;
 }

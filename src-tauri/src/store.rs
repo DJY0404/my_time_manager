@@ -47,7 +47,7 @@ fn worked() -> String {
     format!("(SELECT COALESCE(SUM({SPAN}), 0) FROM sessions s WHERE s.task_id = t.id)")
 }
 
-const LATEST: i64 = 3;
+const LATEST: i64 = 4;
 
 /// 하루 기록의 한 줄
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -62,8 +62,8 @@ pub struct RecordRow {
     pub worked_seconds: i64,
     pub unanswered_seconds: i64,
     pub finished_at: Option<i64>,
-    /// (시작, 종료). 진행 중이면 종료가 없다.
-    pub spans: Vec<(i64, Option<i64>)>,
+    /// (시작, 종료, 중단 사유). 진행 중이면 종료가 없다.
+    pub spans: Vec<(i64, Option<i64>, Option<String>)>,
     /// 남은 일이면 남은 예상 시간
     pub left_minutes: i64,
 }
@@ -160,6 +160,14 @@ impl Store {
                  );
                  CREATE INDEX breaks_by_session ON breaks (session_id);
                  PRAGMA user_version = 3;
+                 COMMIT;",
+            )?;
+        }
+        if version < 4 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE sessions ADD COLUMN stop_reason TEXT;
+                 PRAGMA user_version = 4;
                  COMMIT;",
             )?;
         }
@@ -269,7 +277,8 @@ impl Store {
         let mut sessions = self.conn.prepare(&format!(
             "SELECT s.started_at, s.ended_at, {SPAN},
                  (SELECT COALESCE(SUM(b.ended_at - b.started_at), 0) FROM breaks b
-                  WHERE b.session_id = s.id AND b.ended_at IS NOT NULL AND b.counted_as_work IS NULL)
+                  WHERE b.session_id = s.id AND b.ended_at IS NOT NULL AND b.counted_as_work IS NULL),
+                 s.stop_reason
              FROM sessions s WHERE s.task_id = ?2 AND s.started_at >= ?3 AND s.started_at < ?4 ORDER BY s.started_at"
         ))?;
         let mut rows = query.query(params![now, day, from, to])?;
@@ -296,7 +305,7 @@ impl Store {
             }
             let mut spans = sessions.query(params![now, id, from, to])?;
             while let Some(s) = spans.next()? {
-                row.spans.push((s.get(0)?, s.get(1)?));
+                row.spans.push((s.get(0)?, s.get(1)?, s.get(4)?));
                 row.worked_seconds += s.get::<_, i64>(2)?;
                 row.unanswered_seconds += s.get::<_, i64>(3)?;
             }
@@ -395,6 +404,13 @@ impl Store {
         let tx = self.conn.transaction()?;
         close_open_session(&tx, now)?;
         tx.commit()
+    }
+
+    /// 중단 사유. 비어 있으면 적지 않은 것으로 둔다.
+    pub fn set_stop_reason(&self, session_id: i64, reason: &str) -> Result<()> {
+        let reason = Some(reason.trim()).filter(|r| !r.is_empty());
+        self.conn.execute("UPDATE sessions SET stop_reason = ?2 WHERE id = ?1", params![session_id, reason])?;
+        Ok(())
     }
 
     pub fn complete(&mut self, id: i64, now: i64) -> Result<()> {
@@ -607,6 +623,7 @@ mod tests {
         s.add("못한 일", 10, false, DAY).unwrap();
         s.start(1, 100).unwrap();
         s.stop(200).unwrap();
+        s.set_stop_reason(1, " 전화 옴 ").unwrap();
         s.start(2, 300).unwrap();
         s.leave(2, 350).unwrap();
         s.come_back(2, 400).unwrap();
@@ -620,7 +637,7 @@ mod tests {
         let day = s.record(DAY, 0, 1000, 1500).unwrap();
         let brief: Vec<_> = day.iter().map(|r| (r.title.as_str(), r.status.as_str(), r.worked_seconds)).collect();
         assert_eq!(brief, [("보고서", "done", 500), ("메일", "left", 100), ("시작 없이 완료", "done", 0), ("못한 일", "failed", 0)]);
-        assert_eq!(day[0].spans, [(100, Some(200)), (900, Some(1300))]);
+        assert_eq!(day[0].spans, [(100, Some(200), Some("전화 옴".into())), (900, Some(1300), None)]);
         assert_eq!((day[0].finished_at, day[2].finished_at), (Some(1300), Some(500)));
         assert_eq!((day[1].unanswered_seconds, day[1].left_minutes), (50, 89));
         assert!(s.record(next, 1000, 2000, 1500).unwrap().is_empty());
@@ -710,7 +727,7 @@ mod tests {
             assert_eq!(task(&s, 1, 0).title, "어제 적은 일");
         }
         assert!(dir.join("data-v1-backup.db").exists());
-        assert!(!dir.join("data-v3-backup.db").exists());
+        assert!(!dir.join("data-v4-backup.db").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
