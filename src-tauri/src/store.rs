@@ -20,6 +20,19 @@ pub struct Task {
     /// 전에 못 끝내서 오늘로 가져온 일
     pub carried: bool,
     pub extended_minutes: i64,
+    /// 시작하기로 한 시각
+    pub start_at: Option<i64>,
+    /// 시작하기로 한 시각이 아직 안 됐는지
+    pub later: bool,
+}
+
+/// 시작하기로 한 시각이 됐는데 아직 답하지 않은 일
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartDue {
+    pub id: i64,
+    pub title: String,
+    pub start_at: i64,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -47,7 +60,7 @@ fn worked() -> String {
     format!("(SELECT COALESCE(SUM({SPAN}), 0) FROM sessions s WHERE s.task_id = t.id)")
 }
 
-const LATEST: i64 = 5;
+const LATEST: i64 = 6;
 
 /// 하루 기록의 한 줄
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -71,7 +84,9 @@ pub struct RecordRow {
     pub left_minutes: i64,
 }
 
-const TASK: &str = "t.id, t.title, t.estimate_minutes, t.status, t.must_do, t.carried, t.extended_minutes";
+/// ?1은 지금 시각이어야 한다.
+const TASK: &str = "t.id, t.title, t.estimate_minutes, t.status, t.must_do, t.carried, t.extended_minutes, \
+                    t.start_at, COALESCE(t.start_at > ?1, 0)";
 
 fn read_task(r: &Row) -> Result<Task> {
     Ok(Task {
@@ -82,7 +97,9 @@ fn read_task(r: &Row) -> Result<Task> {
         must_do: r.get(4)?,
         carried: r.get(5)?,
         extended_minutes: r.get(6)?,
-        worked_seconds: r.get(7)?,
+        start_at: r.get(7)?,
+        later: r.get(8)?,
+        worked_seconds: r.get(9)?,
     })
 }
 
@@ -182,6 +199,15 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 6 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE tasks ADD COLUMN start_at INTEGER;
+                 ALTER TABLE tasks ADD COLUMN start_asked INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(Self { conn })
     }
@@ -198,6 +224,39 @@ impl Store {
     pub fn set_must(&self, id: i64, must_do: bool) -> Result<()> {
         self.conn.execute("UPDATE tasks SET must_do = ?2 WHERE id = ?1", params![id, must_do])?;
         Ok(())
+    }
+
+    /// 시작하기로 한 시각을 정하거나 지운다. 시각이 바뀌면 그때 다시 알린다.
+    pub fn set_start(&self, id: i64, at: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET start_asked = CASE WHEN start_at IS ?2 THEN start_asked ELSE 0 END, start_at = ?2 WHERE id = ?1",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
+    /// 시작 알림에 답했다고 남긴다. 시각을 바꾸지 않는 한 다시 알리지 않는다.
+    pub fn set_start_asked(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET start_asked = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// 할 날짜와 시작하기로 한 시각
+    pub fn plan(&self, id: i64) -> Result<(String, Option<i64>)> {
+        self.conn.query_row("SELECT plan_date, start_at FROM tasks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// 시작하기로 한 시각이 된 오늘 일 가운데 가장 이른 것
+    pub fn start_due(&self, day: &str, now: i64) -> Result<Option<StartDue>> {
+        self.conn
+            .query_row(
+                "SELECT id, title, start_at FROM tasks
+                 WHERE plan_date = ?1 AND status = 'planned' AND start_at <= ?2 AND start_asked = 0
+                 ORDER BY start_at, sort_order LIMIT 1",
+                params![day, now],
+                |r| Ok(StartDue { id: r.get(0)?, title: r.get(1)?, start_at: r.get(2)? }),
+            )
+            .optional()
     }
 
     pub fn set_extended(&self, id: i64, minutes: i64) -> Result<()> {
@@ -336,7 +395,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         for id in ids {
             tx.execute(
-                "UPDATE tasks SET plan_date = ?2, status = 'planned', carried = 1,
+                "UPDATE tasks SET plan_date = ?2, status = 'planned', carried = 1, start_at = NULL,
                      sort_order = (SELECT MAX(sort_order) + 1 FROM tasks)
                  WHERE id = ?1 AND plan_date < ?2 AND status IN ('planned','postponed')",
                 params![id, day],
@@ -412,7 +471,7 @@ impl Store {
         if status == "planned" {
             close_open_session(&tx, now)?;
             tx.execute("INSERT INTO sessions (task_id, started_at) VALUES (?1, ?2)", [id, now])?;
-            tx.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [id])?;
+            tx.execute("UPDATE tasks SET status = 'running', start_at = NULL WHERE id = ?1", [id])?;
         }
         tx.commit()
     }
@@ -747,6 +806,36 @@ mod tests {
     }
 
     #[test]
+    fn start_time_is_told_once_and_told_again_when_changed() {
+        let mut s = store();
+        let due = |s: &Store, now| s.start_due(DAY, now).unwrap().map(|d| d.id);
+        s.set_start(1, Some(1000)).unwrap();
+        assert!(task(&s, 1, 999).later && !task(&s, 1, 1000).later && !task(&s, 2, 0).later);
+        assert_eq!((due(&s, 999), due(&s, 1000)), (None, Some(1)));
+        assert_eq!(s.start_due("2026-12-29", 1000).unwrap(), None, "다른 날의 일은 알리지 않는다");
+        s.set_start_asked(1).unwrap();
+        s.set_start(1, Some(1000)).unwrap();
+        assert_eq!(due(&s, 2000), None, "이름만 고치면 다시 알리지 않는다");
+        s.set_start(1, Some(2600)).unwrap();
+        assert_eq!((due(&s, 2599), due(&s, 2600)), (None, Some(1)));
+        s.set_start(2, Some(2500)).unwrap();
+        assert_eq!(due(&s, 3000), Some(2), "이른 것부터");
+        s.start(2, 3000).unwrap();
+        s.stop(3100).unwrap();
+        assert_eq!((due(&s, 3200), task(&s, 2, 3200).start_at), (Some(1), None), "시작한 일은 시작 시각이 끝난다");
+        s.complete(1, 3200).unwrap();
+        assert_eq!(due(&s, 3300), None);
+    }
+
+    #[test]
+    fn start_time_of_another_day_is_dropped_when_carried() {
+        let mut s = store();
+        s.set_start(1, Some(1000)).unwrap();
+        s.carry(&[1], "2026-12-29").unwrap();
+        assert_eq!(s.tasks("2026-12-29", 2000).unwrap()[0].start_at, None);
+    }
+
+    #[test]
     fn my_order_is_kept_for_that_day_only_and_new_tasks_go_last() {
         let mut s = store();
         s.save_order(&[2, 1], DAY).unwrap();
@@ -802,7 +891,7 @@ mod tests {
             assert_eq!(task(&s, 1, 0).title, "어제 적은 일");
         }
         assert!(dir.join("data-v1-backup.db").exists());
-        assert!(!dir.join("data-v5-backup.db").exists());
+        assert!(!dir.join("data-v6-backup.db").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

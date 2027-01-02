@@ -15,7 +15,7 @@ use settings::Settings;
 use chrono::Timelike;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-use store::{RecordRow, Running, Store, Task};
+use store::{RecordRow, Running, StartDue, Store, Task};
 use tauri::menu::{Menu, MenuItem};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -28,7 +28,7 @@ const AUTOSTART_ARG: &str = "--autostart";
 
 struct App {
     store: Mutex<Store>,
-    /// 알림 창이 떠 있으면 그 작업 구간의 id와 종류
+    /// 알림 창이 떠 있으면 그 작업 구간의 id와 종류. 시작 시각 알림이면 할 일의 id
     alert_session: Mutex<Option<(i64, Kind)>>,
     /// 꺼졌다 켜져서 이어할지 물어야 하는 작업 구간의 id
     restarted_session: Mutex<Option<i64>>,
@@ -76,6 +76,8 @@ struct View {
     tasks: Vec<Task>,
     running: Option<Running>,
     alert: Option<Kind>,
+    /// 시작 시각 알림이 가리키는 일
+    start_due: Option<StartDue>,
     ask: Option<Ask>,
     /// 내일 날짜와 미리 적어둔 할 일
     tomorrow_day: String,
@@ -128,13 +130,37 @@ fn check(title: &str, time: &str) -> Reply<(String, i64)> {
     Ok((title.to_string(), minutes))
 }
 
+/// "17:30"처럼 적은 시작 시각을 그날의 UTC 초로 바꾼다. 비어 있으면 정하지 않은 것이다. before는 전에 정해둔 시각.
+fn start_at(day: &str, text: &str, before: Option<i64>) -> Reply<Option<i64>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let problem = |message: &str| Problem { field: "start", message: message.into() };
+    let at = chrono::NaiveDateTime::parse_from_str(&format!("{day} {text}"), "%Y-%m-%d %H:%M")
+        .ok()
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+        .ok_or_else(|| problem("시작 시간을 알아듣지 못했어."))?
+        .timestamp();
+    if Some(at) != before && at <= now() {
+        return Err(problem("시작 시간이 이미 지났어. 오전, 오후를 확인해줘."));
+    }
+    Ok(Some(at))
+}
+
 /// 상태가 바뀐 뒤 작은 창과 알림 창을 맞추고 화면에 알린다.
 fn refresh(app: &AppHandle) -> Reply<()> {
     let state = app.state::<App>();
-    let running = state.store().running(now())?;
+    let (running, start) = {
+        let store = state.store();
+        (store.running(now())?, store.start_due(&today(), now())?)
+    };
     let stale = {
         let mut alert = state.alert();
-        let stale = alert.is_some_and(|(id, _)| running.as_ref().map(|r| r.session_id) != Some(id));
+        let stale = alert.is_some_and(|(id, kind)| match kind {
+            Kind::Start => start.as_ref().map(|s| s.id) != Some(id),
+            _ => running.as_ref().map(|r| r.session_id) != Some(id),
+        });
         if stale {
             *alert = None;
         }
@@ -180,10 +206,12 @@ fn view(state: State<App>) -> Reply<View> {
     let now = now();
     let ordered = store.user_ordered(&today())?;
     let tasks = order::arrange(store.tasks(&today(), now)?, ordered);
+    let alert = state.alert().map(|(_, kind)| kind);
     Ok(View {
-        reason: tasks.iter().find(|t| t.status == "planned").map(|t| order::reason(t, ordered)),
+        reason: tasks.iter().find(|t| t.ready()).map(|t| order::reason(t, ordered)),
         running: store.running(now)?,
-        alert: state.alert().map(|(_, kind)| kind),
+        alert,
+        start_due: if alert == Some(Kind::Start) { store.start_due(&today(), now)? } else { None },
         ask: state.ask().clone(),
         tomorrow: store.tasks(&tomorrow(), now)?.into_iter().filter(|t| t.status == "planned").collect(),
         tomorrow_day: tomorrow(),
@@ -198,13 +226,20 @@ fn snooze_until(store: &Store) -> Reply<Option<i64>> {
     Ok(store.setting("snooze_until")?.and_then(|v| v.parse().ok()))
 }
 
-/// start: 적은 일을 제안 없이 바로 시작한다.
+/// start: 적은 일을 제안 없이 바로 시작한다. at은 시작하기로 한 시각("17:30")이고 없으면 빈 글자다.
 #[tauri::command]
-fn add_task(app: AppHandle, state: State<App>, title: String, time: String, must: bool, start: bool, day: Option<String>) -> Reply<()> {
+#[allow(clippy::too_many_arguments)]
+fn add_task(app: AppHandle, state: State<App>, title: String, time: String, at: String, must: bool, start: bool, day: Option<String>) -> Reply<()> {
     let (title, minutes) = check(&title, &time)?;
     // 내일 할 일을 적는 사이에 자정이 지나면, 화면에 보이던 날짜(이제 오늘)에 넣는다.
     let day = day.filter(|d| *d == tomorrow()).unwrap_or_else(today);
-    let id = state.store().add(&title, minutes, must, &day)?;
+    let at = if start { None } else { start_at(&day, &at, None)? };
+    let id = {
+        let store = state.store();
+        let id = store.add(&title, minutes, must, &day)?;
+        store.set_start(id, at)?;
+        id
+    };
     if start {
         return start_task(app.clone(), app.state(), id);
     }
@@ -236,7 +271,7 @@ fn reorder(app: &AppHandle, change: impl FnOnce(&[Task]) -> Vec<i64>) -> Reply<(
 }
 
 fn planned_ids(tasks: &[Task]) -> Vec<i64> {
-    tasks.iter().filter(|t| t.status == "planned").map(|t| t.id).collect()
+    tasks.iter().filter(|t| t.ready()).map(|t| t.id).collect()
 }
 
 #[tauri::command]
@@ -283,10 +318,35 @@ fn ask_now(app: AppHandle, state: State<App>) -> Reply<()> {
 }
 
 #[tauri::command]
-fn update_task(app: AppHandle, state: State<App>, id: i64, title: String, time: String) -> Reply<()> {
+fn update_task(app: AppHandle, state: State<App>, id: i64, title: String, time: String, at: String) -> Reply<()> {
     let (title, minutes) = check(&title, &time)?;
-    state.store().update(id, &title, minutes)?;
+    {
+        let store = state.store();
+        let (day, before) = store.plan(id)?;
+        let at = start_at(&day, &at, before)?;
+        store.update(id, &title, minutes)?;
+        store.set_start(id, at)?;
+    }
     refresh(&app)
+}
+
+/// 시작 시각 알림에서 "10분 뒤"
+#[tauri::command]
+fn delay_start(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    // 화면에는 분까지만 보이므로 분 단위로 올림한다.
+    let at = (now() + SNOOZE_SECONDS + 59) / 60 * 60;
+    state.store().set_start(id, Some(at))?;
+    refresh(&app)
+}
+
+/// 시작 시각 알림에서 "시간 바꾸기". 할 일 창에서 그 일을 고치게 한다.
+#[tauri::command]
+fn change_start(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    state.store().set_start_asked(id)?;
+    refresh(&app)?;
+    open_page(&app, "tasks");
+    let _ = app.emit("edit", id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -593,6 +653,7 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
             clock.last_saved = now;
         }
 
+        let start = store.start_due(&today(), now)?.map(|s| (s.id, Kind::Start));
         if let Some(r) = store.running(now)? {
             let due = alarm::due(r.session_seconds, settings.alert_minutes, store.notified(r.session_id)?);
             let facts = alarm::Facts {
@@ -604,7 +665,10 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
             };
             let mut alert = state.alert();
             let open = alert.map(|(_, kind)| kind);
-            let want = alarm::choose(&facts, open);
+            let mut want = alarm::choose(&facts, open).map(|kind| (r.session_id, kind));
+            if start.is_some() && alarm::start_fits(facts.away, want.map(|(_, kind)| kind)) {
+                want = start;
+            }
             match want {
                 None => {
                     close_alert = open.is_some();
@@ -612,12 +676,12 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
                 }
                 // 미룬 알림은 기록을 남기지 않으므로 끝나면 한 번 띄운다.
                 Some(_) if muted => {}
-                Some(kind) => {
+                Some((id, kind)) => {
                     if let (Some(count), Kind::Interval | Kind::Estimate) = (due, kind) {
-                        store.set_notified(r.session_id, count)?;
+                        store.set_notified(id, count)?;
                     }
-                    if want != open || (kind == Kind::Interval && due.is_some()) {
-                        *alert = Some((r.session_id, kind));
+                    if want != *alert || (kind == Kind::Interval && due.is_some()) {
+                        *alert = want;
                         show = Some("alert");
                     }
                 }
@@ -632,6 +696,15 @@ fn tick(app: &AppHandle, clock: &mut Clock) -> Reply<()> {
             // "나중에"를 누른 지 10분이 지나면 다시 묻는다.
             store.set_setting("snooze_until", "")?;
             show = Some("main");
+        } else if start.is_some() && *state.alert() != start {
+            *state.alert() = start;
+            show = Some("alert");
+        }
+        // 답하지 않은 채 날이 바뀌면 지난 일이 되므로 알림을 거둔다.
+        let mut alert = state.alert();
+        if start.is_none() && matches!(*alert, Some((_, Kind::Start))) {
+            *alert = None;
+            close_alert = true;
         }
     }
     clock.last_check = now;
@@ -869,7 +942,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
             set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks, extend_task,
-            answer_return, resume_task, fail_task, undo_finish, record,
+            answer_return, resume_task, fail_task, undo_finish, delay_start, change_start, record,
             answer_reason, ask_fail_reason, get_settings, save_settings, toggle_pause
         ])
         .setup(|app| {

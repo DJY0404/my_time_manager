@@ -52,7 +52,13 @@ ul { list-style: none; margin: 14px 0; padding: 0; }
 #tasks, #tomorrow-tasks { display: flex; flex-direction: column; gap: 6px; }
 #tasks:empty, #tomorrow-tasks:empty { display: none; }
 #page-tasks li, #page-tomorrow li { position: relative; display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 7px 8px 7px 14px; border-radius: 12px; background: var(--card); box-shadow: var(--shadow); }
-#page-tasks li.planned { padding-left: 2px; }
+#page-tasks li.planned:not(.later) { padding-left: 2px; }
+#page-tasks li.later { padding-left: 28px; }
+.when { padding: 2px 9px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-ink); font-size: 13px; font-weight: 600; white-space: nowrap; }
+li form { flex-wrap: wrap; align-items: center; padding: 4px 6px 4px 0; }
+li form input:first-child { flex: 1 1 calc(100% - 120px); }
+label.start { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; white-space: nowrap; }
+label.start input { flex: none; padding: 6px 8px; color: var(--ink); font-size: 14px; }
 li .title { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .worked { font-variant-numeric: tabular-nums; font-size: 13px; white-space: nowrap; }
 .worked b { font-weight: 600; }
@@ -125,9 +131,11 @@ li.running :focus-visible { outline-color: #fff; }
 #stopped label { flex: 1 1 100%; font-weight: 600; overflow-wrap: anywhere; }
 
 /* 아래에 붙어 있는 입력칸 */
-.composer { position: sticky; bottom: 12px; z-index: 2; align-items: center; gap: 6px; padding: 7px; border-radius: 14px; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 6px 20px light-dark(#1a203018, #0006); }
+.composer { position: sticky; bottom: 12px; z-index: 2; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px; border-radius: 14px; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 6px 20px light-dark(#1a203018, #0006); }
 .composer:focus-within { box-shadow: 0 0 0 2px var(--accent), 0 6px 20px light-dark(#1a203018, #0006); }
 .composer input:not([type]) { background: none; padding: 7px 8px; }
+.composer input:first-child { flex: 1 1 100%; }
+.composer label.must { margin-right: auto; }
 .composer input:not([type], .bad):focus-visible { outline: none; }
 #draft #time, #tomorrow-draft .time { flex: 0 0 72px; background: var(--soft); text-align: center; }
 input.time { flex: 0 0 110px; }
@@ -137,7 +145,7 @@ label.must:has(:checked) { background: var(--must-soft); color: var(--must); fon
 label.must:has(:focus-visible) { outline: 2px solid var(--accent); }
 label.must input { position: absolute; opacity: 0; pointer-events: none; }
 
-#undo { position: fixed; left: 50%; bottom: 76px; z-index: 6; translate: -50% 0; display: flex; align-items: center; gap: 12px; max-width: calc(100% - 36px); padding: 7px 8px 7px 16px; border-radius: 12px; background: light-dark(#23272e, #e9ecf0); color: light-dark(#fff, #191c21); box-shadow: 0 8px 24px #0004; }
+#undo { position: fixed; left: 50%; bottom: 116px; z-index: 6; translate: -50% 0; display: flex; align-items: center; gap: 12px; max-width: calc(100% - 36px); padding: 7px 8px 7px 16px; border-radius: 12px; background: light-dark(#23272e, #e9ecf0); color: light-dark(#fff, #191c21); box-shadow: 0 8px 24px #0004; }
 #undo span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #undo button { flex: none; padding: 5px 12px; background: light-dark(#ffffff26, #0000001a); color: inherit; font-weight: 600; }
 

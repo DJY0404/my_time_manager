@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "할 일 시간 알리미",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "identifier": "local.mytimemanager",
   "build": {
     "beforeDevCommand": "npm run dev",

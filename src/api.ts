@@ -9,6 +9,9 @@ export interface Task {
   mustDo: boolean;
   carried: boolean;
   extendedMinutes: number;
+  /** 시작하기로 한 시각(초). later면 아직 그때가 안 됐다. */
+  startAt: number | null;
+  later: boolean;
 }
 export interface Running {
   sessionId: number;
@@ -24,7 +27,8 @@ export interface Running {
 export interface View {
   tasks: Task[];
   running: Running | null;
-  alert: "interval" | "estimate" | "return" | "restart" | null;
+  alert: "interval" | "estimate" | "return" | "restart" | "start" | null;
+  startDue: { id: number; title: string; startAt: number } | null;
   reason: string | null;
   ask: { why: "stop" | "fail"; id: number; title: string; reason: string } | null;
   tomorrowDay: string;
@@ -52,7 +56,7 @@ export interface DayRecord {
   rows: RecordRow[];
 }
 export interface Problem {
-  field: "title" | "time" | "save" | "settings";
+  field: "title" | "time" | "start" | "save" | "settings";
   message: string;
 }
 
@@ -72,6 +76,15 @@ export function minutesText(minutes: number): string {
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
   return [h ? `${h}시간` : "", m || !h ? `${m}분` : ""].filter(Boolean).join(" ");
+}
+
+/** 오후 5:30 */
+export const timeText = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString("ko-KR", { hour: "numeric", minute: "2-digit" });
+/** 시각 입력칸에 넣는 17:30 */
+export function timeValue(seconds: number | null): string {
+  if (seconds === null) return "";
+  const t = new Date(seconds * 1000);
+  return `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
 }
 
 export function clockText(seconds: number): string {

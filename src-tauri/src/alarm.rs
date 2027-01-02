@@ -11,6 +11,13 @@ pub enum Kind {
     Return,
     /// 일하던 중에 앱이 꺼졌다 다시 켜짐
     Restart,
+    /// 시작하기로 한 시각이 됨. 일하는 중이 아니어도 뜬다.
+    Start,
+}
+
+/// 시작 시각 알림을 지금 띄워도 되는지. 30분 알림보다는 먼저지만, 꼭 답해야 하는 다른 알림은 기다린다.
+pub fn start_fits(away: bool, other: Option<Kind>) -> bool {
+    !away && matches!(other, None | Some(Kind::Interval | Kind::Start))
 }
 
 pub struct Facts {
@@ -61,7 +68,7 @@ pub fn extend(estimate_minutes: i64, extended_minutes: i64, worked_seconds: i64)
 
 #[cfg(test)]
 mod tests {
-    use super::{choose, due, estimate_reached, extend, Facts, Kind};
+    use super::{choose, due, start_fits, estimate_reached, extend, Facts, Kind};
 
     const NOTHING: Facts =
         Facts { away: false, restarted: false, unanswered: false, estimate_reached: false, interval_due: false };
@@ -74,6 +81,13 @@ mod tests {
         assert_eq!(choose(&Facts { restarted: false, ..all }, None), Some(Kind::Return));
         assert_eq!(choose(&Facts { restarted: false, unanswered: false, ..all }, None), Some(Kind::Estimate));
         assert_eq!(choose(&Facts { interval_due: true, ..NOTHING }, None), Some(Kind::Interval));
+    }
+
+    #[test]
+    fn start_alert_waits_for_important_ones_only() {
+        assert!(start_fits(false, None) && start_fits(false, Some(Kind::Interval)));
+        assert!(!start_fits(false, Some(Kind::Estimate)) && !start_fits(false, Some(Kind::Return)) && !start_fits(false, Some(Kind::Restart)));
+        assert!(!start_fits(true, None));
     }
 
     #[test]

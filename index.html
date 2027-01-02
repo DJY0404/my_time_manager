@@ -27,7 +27,8 @@
     <ul id="tasks"></ul>
     <form id="draft" class="composer" novalidate>
       <input id="title" placeholder="할 일 추가하기" aria-label="할 일" autocomplete="off" />
-      <input id="time" placeholder="40분" aria-label="예상 시간" autocomplete="off" />
+      <input id="time" placeholder="40분" aria-label="예상 시간" title="예상 시간" autocomplete="off" />
+      <label class="start" title="정하면 그때까지 묻지 않고, 시간이 되면 알려줘">시작 <input id="start" type="time" aria-label="시작 시간" /></label>
       <label class="must"><input id="must" type="checkbox" />꼭</label>
       <button class="primary">추가</button>
       <button type="button" id="start-now">바로 시작</button>
@@ -42,7 +43,8 @@
       <ul id="tomorrow-tasks"></ul>
       <form id="tomorrow-draft" class="composer" novalidate>
         <input id="tomorrow-title" placeholder="내일 할 일 추가하기" aria-label="내일 할 일" autocomplete="off" />
-        <input id="tomorrow-time" class="time" placeholder="40분" aria-label="예상 시간" autocomplete="off" />
+        <input id="tomorrow-time" class="time" placeholder="40분" aria-label="예상 시간" title="예상 시간" autocomplete="off" />
+        <label class="start" title="정하면 그때까지 묻지 않고, 시간이 되면 알려줘">시작 <input id="tomorrow-start" type="time" aria-label="시작 시간" /></label>
         <label class="must"><input id="tomorrow-must" type="checkbox" />꼭</label>
         <button class="primary">추가</button>
       </form>
