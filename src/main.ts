@@ -1,7 +1,7 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { clockText, getView, minutesText, showProblem, type Problem, type Task, type View } from "./api";
+import { clockText, getView, minutesText, paintBar, showProblem, type Problem, type Task, type View } from "./api";
 import { renderRecord, showToday } from "./record";
 import { renderPause, renderSettings } from "./settings";
 
@@ -257,8 +257,28 @@ function mustButton(task: Task): HTMLButtonElement {
   must.ariaPressed = String(task.mustDo);
   return must;
 }
+/** 자주 쓰지 않는 버튼은 ⋯ 안에 넣는다. */
+function menu(task: Task, ...buttons: HTMLButtonElement[]): HTMLDetailsElement {
+  const box = document.createElement("details");
+  box.className = "menu";
+  const dots = Object.assign(document.createElement("summary"), { textContent: "⋯", title: "더 보기", ariaLabel: `${task.title} 더 보기` });
+  const items = document.createElement("div");
+  items.append(...buttons);
+  box.append(dots, items);
+  box.addEventListener("toggle", () => {
+    // 아래에 자리가 없으면 위로 연다.
+    if (box.open) box.classList.toggle("up", dots.getBoundingClientRect().bottom + items.offsetHeight + 90 > innerHeight && dots.getBoundingClientRect().top > items.offsetHeight);
+  });
+  return box;
+}
+function closeMenus(except: Node | null): void {
+  for (const box of document.querySelectorAll<HTMLDetailsElement>("details.menu[open]")) if (!except || !box.contains(except)) box.open = false;
+}
+window.addEventListener("click", (e) => closeMenus(e.target as Node));
+window.addEventListener("keydown", (e) => e.key === "Escape" && closeMenus(null));
+
 const editButton = (task: Task) => button("수정", () => { editing = task.id; void render(); });
-const deleteButton = (task: Task) => button("삭제", () => confirm(`"${task.title}" 삭제할까?`) && run("delete_task", { id: task.id }));
+const deleteButton = (task: Task) => button("삭제", () => confirm(`"${task.title}" 삭제할까?`) && run("delete_task", { id: task.id }), "danger");
 
 /** tomorrow: 내일 목록에서는 아직 시작하거나 끝낼 수 없다. */
 function taskRow(task: Task, tomorrow = false): HTMLLIElement {
@@ -268,29 +288,39 @@ function taskRow(task: Task, tomorrow = false): HTMLLIElement {
   const title = Object.assign(document.createElement("span"), { className: "title", textContent: task.title });
   const time = Object.assign(document.createElement("span"), { className: "worked" });
   time.dataset.task = String(task.id);
-  if (task.status === "planned" && !tomorrow) row.append(handle(row, task));
-  row.append(title, time);
-  if (task.status === "planned" && !tomorrow) row.append(button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "primary" : ""));
-  if (task.status === "running") row.append(button("중단", () => runAndAsk("stop_task")));
   if (tomorrow) {
-    row.append(mustButton(task), editButton(task), deleteButton(task));
+    row.append(title, time, mustButton(task), menu(task, editButton(task), deleteButton(task)));
     return row;
   }
-  if (task.status === "failed") row.append(Object.assign(document.createElement("span"), { className: "badge failed", textContent: "못했음" }));
-  if (task.status === "planned" || task.status === "running") {
-    row.append(mustButton(task));
-    row.append(button("완료", () => run("complete_task", { id: task.id })));
-    row.append(button("못했음", () => runAndAsk("fail_task", { id: task.id })));
-    row.append(editButton(task));
+  const complete = button("완료", () => run("complete_task", { id: task.id }), task.status === "running" ? "finish" : "check");
+  const fail = button("못했음", () => runAndAsk("fail_task", { id: task.id }));
+  if (task.status === "planned") {
+    complete.title = "완료";
+    complete.ariaLabel = `${task.title} 완료`;
+    const first = button("이거 먼저", () => opinion("put_first", { id: task.id }), picking ? "first primary" : "first");
+    row.append(handle(row, task), complete, title, first, time, mustButton(task), menu(task, fail, editButton(task), deleteButton(task)));
+  } else if (task.status === "running") {
+    const bar = Object.assign(document.createElement("div"), { className: "bar" });
+    bar.append(document.createElement("i"));
+    row.append(title, menu(task, fail, editButton(task), deleteButton(task)), time, bar, complete, button("중단", () => runAndAsk("stop_task")), mustButton(task));
+  } else {
+    const mark = Object.assign(document.createElement("span"), { className: "mark", ariaHidden: "true" });
+    row.append(mark, title, time);
+    if (task.status === "failed") row.append(Object.assign(document.createElement("span"), { className: "badge failed", textContent: "못했음" }));
+    row.append(menu(task, deleteButton(task)));
   }
-  row.append(deleteButton(task));
   return row;
 }
 
 function paintTimes(tasks: Task[]): void {
   for (const task of tasks) {
     const cell = document.querySelector<HTMLElement>(`[data-task="${task.id}"]`);
-    if (cell) cell.textContent = `${task.workedSeconds ? `${clockText(task.workedSeconds)} / ` : ""}${minutesText(task.estimateMinutes)}${task.extendedMinutes ? ` (+${minutesText(task.extendedMinutes)})` : ""}`;
+    if (!cell) continue;
+    const estimate = `${minutesText(task.estimateMinutes)}${task.extendedMinutes ? ` (+${minutesText(task.extendedMinutes)})` : ""}`;
+    const worked = task.workedSeconds || task.status === "running" ? clockText(task.workedSeconds) : "";
+    cell.replaceChildren(...(worked ? [Object.assign(document.createElement("b"), { textContent: worked }), ` / ${estimate}`] : [estimate]));
+    const bar = cell.parentElement!.querySelector<HTMLElement>(".bar");
+    if (bar) paintBar(bar, task);
   }
 }
 
@@ -322,10 +352,14 @@ async function render(): Promise<void> {
     tomorrowDay = view.tomorrowDay;
     $("#tomorrow-name").textContent = `${new Date(`${tomorrowDay}T00:00:00`).toLocaleDateString("ko-KR", { month: "long", day: "numeric", weekday: "long" })}에 할 일`;
     $("#tomorrow-total").textContent = `예상 시간 합계: ${minutesText(view.tomorrow.reduce((sum, t) => sum + t.estimateMinutes, 0))}`;
+    $("#today-name").textContent = new Date().toLocaleDateString("ko-KR", { month: "long", day: "numeric", weekday: "long" });
     $("#hint").hidden = tasks.length > 0;
     const open = tasks.filter((t) => t.status === "planned" || t.status === "running");
     const left = open.reduce((sum, t) => sum + Math.max(0, t.estimateMinutes + t.extendedMinutes - Math.floor(t.workedSeconds / 60)), 0);
-    $("#total").textContent = `예상 시간 합계: ${minutesText(tasks.reduce((sum, t) => sum + t.estimateMinutes, 0))} · 남은 일 ${open.length}개, ${minutesText(left)}`;
+    const done = tasks.filter((t) => t.status === "done").length;
+    $("#total").textContent = `${tasks.length}개 중 ${done}개 완료 · 남은 일 ${open.length}개, ${minutesText(left)} · 예상 합계 ${minutesText(tasks.reduce((sum, t) => sum + t.estimateMinutes, 0))}`;
+    $("#total").hidden = $("#day-bar").hidden = !tasks.length;
+    $("#day-bar").style.setProperty("--done", `${(done / Math.max(1, tasks.length)) * 100}%`);
   } catch (e) {
     showProblem(e as Problem);
   }

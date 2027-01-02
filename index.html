@@ -16,30 +16,36 @@
       <button type="button" id="stop-skip">안 적을래</button>
     </form>
     <main id="page-tasks">
+    <header>
+      <h1 id="today-name"></h1>
+      <p id="total"></p>
+      <div class="bar" id="day-bar" aria-hidden="true"><i></i></div>
+    </header>
     <p id="hint">오늘 할 일 다 적어줘. 다 적지 않아도 시작할 수 있어.</p>
     <section id="carry" hidden></section>
     <section id="proposal" aria-live="polite" hidden></section>
     <ul id="tasks"></ul>
-    <form id="draft" novalidate>
-      <input id="title" placeholder="할 일" aria-label="할 일" autocomplete="off" />
+    <form id="draft" class="composer" novalidate>
+      <input id="title" placeholder="할 일 추가하기" aria-label="할 일" autocomplete="off" />
       <input id="time" placeholder="40분" aria-label="예상 시간" autocomplete="off" />
       <label class="must"><input id="must" type="checkbox" />꼭</label>
-      <button>추가</button>
+      <button class="primary">추가</button>
       <button type="button" id="start-now">바로 시작</button>
     </form>
-    <p id="total"></p>
     </main>
     <main id="page-tomorrow" hidden>
-      <h1 id="tomorrow-name"></h1>
+      <header>
+        <h1 id="tomorrow-name"></h1>
+        <p id="tomorrow-total"></p>
+      </header>
       <p id="tomorrow-hint">미리 적어두면 내일 "오늘 할 일"에 자동으로 떠.</p>
       <ul id="tomorrow-tasks"></ul>
-      <form id="tomorrow-draft" novalidate>
-        <input id="tomorrow-title" placeholder="할 일" aria-label="내일 할 일" autocomplete="off" />
+      <form id="tomorrow-draft" class="composer" novalidate>
+        <input id="tomorrow-title" placeholder="내일 할 일 추가하기" aria-label="내일 할 일" autocomplete="off" />
         <input id="tomorrow-time" class="time" placeholder="40분" aria-label="예상 시간" autocomplete="off" />
         <label class="must"><input id="tomorrow-must" type="checkbox" />꼭</label>
-        <button>추가</button>
+        <button class="primary">추가</button>
       </form>
-      <p id="tomorrow-total"></p>
     </main>
     <main id="page-record" hidden>
       <div class="day">
@@ -48,20 +54,22 @@
         <button type="button" id="next-day" aria-label="다음 날">▶</button>
         <input id="day" type="date" aria-label="날짜 고르기" />
       </div>
-      <p id="day-total"></p>
+      <div id="day-total"></div>
       <ul id="rows"></ul>
     </main>
     <main id="page-settings" hidden>
       <form id="settings" novalidate>
-        <label>알림 간격 <span><input id="alert-minutes" type="number" min="1" max="480" /> 분</span></label>
-        <label>자리 비움 기준 <span><input id="away-minutes" type="number" min="1" max="120" /> 분 동안 입력이 없으면</span></label>
-        <label>조용한 시간대 <span><input id="quiet-on" type="checkbox" /> 이 시간에는 알리지 않기</span></label>
+        <label><b>알림 간격</b> <span><input id="alert-minutes" type="number" min="1" max="480" /> 분</span></label>
+        <label><b>자리 비움 기준</b> <span><input id="away-minutes" type="number" min="1" max="120" /> 분 동안 입력이 없으면</span></label>
+        <label><b>조용한 시간대</b> <span>이 시간에는 알리지 않기 <input id="quiet-on" class="switch" type="checkbox" /></span></label>
         <div class="times"><input id="quiet-start" type="time" aria-label="조용한 시간 시작" /> ~ <input id="quiet-end" type="time" aria-label="조용한 시간 끝" /></div>
-        <label>자동 실행 <span><input id="autostart" type="checkbox" /> 윈도우를 켜면 같이 켜기</span></label>
+        <label><b>자동 실행</b> <span>윈도우를 켜면 같이 켜기 <input id="autostart" class="switch" type="checkbox" /></span></label>
         <div class="save"><button class="primary">저장</button> <span id="settings-saved" role="status" hidden>저장했어.</span></div>
       </form>
-      <p id="pause-text"></p>
-      <button type="button" id="pause"></button>
+      <div class="card pause">
+        <p id="pause-text"></p>
+        <button type="button" id="pause"></button>
+      </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

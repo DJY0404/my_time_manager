@@ -80,6 +80,13 @@ export function clockText(seconds: number): string {
   return `${h ? `${h}:` : ""}${two(Math.floor(seconds / 60) % 60)}:${two(seconds % 60)}`;
 }
 
+/** 예상 시간 중 얼마나 썼는지 막대로 보여준다. 예상을 넘기면 색이 바뀐다. */
+export function paintBar(bar: HTMLElement, t: { workedSeconds: number; estimateMinutes: number; extendedMinutes: number }): void {
+  const ratio = t.workedSeconds / Math.max(60, (t.estimateMinutes + t.extendedMinutes) * 60);
+  bar.classList.toggle("over", ratio > 1);
+  bar.style.setProperty("--done", `${Math.min(100, ratio * 100)}%`);
+}
+
 export function showProblem(problem: Partial<Problem> | string | null): void {
   const box = document.querySelector<HTMLElement>("#problem")!;
   box.hidden = problem === null;

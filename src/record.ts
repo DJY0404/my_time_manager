@@ -58,10 +58,16 @@ export async function renderRecord(): Promise<void> {
   $<HTMLButtonElement>("#next-day").disabled = day === today;
   const count = (status: RecordRow["status"]) => rows.filter((r) => r.status === status).length;
   const left = rows.filter((r) => r.status === "left" || r.status === "running");
-  const parts = [`총 작업 시간 ${minutes(rows.reduce((sum, r) => sum + r.workedSeconds, 0))}`, `완료 ${count("done")}개`];
-  if (count("failed")) parts.push(`못했음 ${count("failed")}개`);
-  if (left.length) parts.push(`남은 일 ${left.length}개${day === today ? `, ${minutesText(left.reduce((sum, r) => sum + r.leftMinutes, 0))}` : ""}`);
-  $("#day-total").textContent = rows.length ? parts.join(" · ") : "이날은 기록이 없어.";
+  const parts = [["총 작업 시간", minutes(rows.reduce((sum, r) => sum + r.workedSeconds, 0))], ["완료", `${count("done")}개`]];
+  if (count("failed")) parts.push(["못했음", `${count("failed")}개`]);
+  if (left.length) parts.push([day === today ? `남은 일, ${minutesText(left.reduce((sum, r) => sum + r.leftMinutes, 0))}` : "남은 일", `${left.length}개`]);
+  $("#day-total").className = rows.length ? "stats" : "";
+  if (!rows.length) $("#day-total").textContent = "이날은 기록이 없어.";
+  else $("#day-total").replaceChildren(...parts.map(([name, value]) => {
+    const box = document.createElement("div");
+    box.append(line("name", `${name} `), line("value", value));
+    return box;
+  }));
   $("#rows").replaceChildren(...rows.map(rowView));
 }
 
