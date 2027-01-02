@@ -92,6 +92,25 @@ reasonForm.addEventListener("submit", (e) => {
 });
 $("#stop-skip").addEventListener("click", () => answerReason(""));
 
+const undoBar = $("#undo");
+let undoTimer = 0;
+let undoId = 0;
+/** 잘못 눌렀을 때 바로 되돌릴 수 있게 잠깐 띄운다. */
+async function completeTask(task: Task): Promise<void> {
+  if (!(await run("complete_task", { id: task.id }))) return;
+  undoId = task.id;
+  undoBar.querySelector("span")!.textContent = `"${task.title}" 완료했어.`;
+  undoBar.hidden = false;
+  clearTimeout(undoTimer);
+  undoTimer = window.setTimeout(() => (undoBar.hidden = true), 8000);
+}
+async function undo(id: number): Promise<void> {
+  if (!(await run("undo_finish", { id }))) return;
+  if (id === undoId) undoBar.hidden = true;
+  open("tasks");
+}
+undoBar.querySelector("button")!.addEventListener("click", () => undo(undoId));
+
 /** 지난 일을 오늘로 가져올지 묻는다. 묻는 중이면 true. */
 function paintCarry({ leftovers, askCarry, running }: View): boolean {
   const box = $("#carry");
@@ -292,7 +311,7 @@ function taskRow(task: Task, tomorrow = false): HTMLLIElement {
     row.append(title, time, mustButton(task), menu(task, editButton(task), deleteButton(task)));
     return row;
   }
-  const complete = button("완료", () => run("complete_task", { id: task.id }), task.status === "running" ? "finish" : "check");
+  const complete = button("완료", () => completeTask(task), task.status === "running" ? "finish" : "check");
   const fail = button("못했음", () => runAndAsk("fail_task", { id: task.id }));
   if (task.status === "planned") {
     complete.title = "완료";
@@ -307,7 +326,7 @@ function taskRow(task: Task, tomorrow = false): HTMLLIElement {
     const mark = Object.assign(document.createElement("span"), { className: "mark", ariaHidden: "true" });
     row.append(mark, title, time);
     if (task.status === "failed") row.append(Object.assign(document.createElement("span"), { className: "badge failed", textContent: "못했음" }));
-    row.append(menu(task, deleteButton(task)));
+    row.append(menu(task, button("되돌리기", () => undo(task.id)), deleteButton(task)));
   }
   return row;
 }

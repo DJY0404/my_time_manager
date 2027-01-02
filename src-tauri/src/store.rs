@@ -449,6 +449,15 @@ impl Store {
         self.finish(id, now, "failed")
     }
 
+    /// 잘못 누른 완료나 못했음을 되돌린다. 일한 시간은 그대로 남고, 다시 시작하기 전까지 시간은 가지 않는다.
+    pub fn undo_finish(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET status = 'planned', finished_at = NULL, fail_reason = NULL WHERE id = ?1 AND status IN ('done', 'failed')",
+            [id],
+        )?;
+        Ok(())
+    }
+
     /// 목록에서만 빼고 일한 기록은 남긴다.
     pub fn delete(&mut self, id: i64, now: i64) -> Result<()> {
         self.finish(id, now, "canceled")
@@ -714,6 +723,27 @@ mod tests {
         assert!(s.running(100).unwrap().is_none());
         assert_eq!((task(&s, 1, 100).status.as_str(), task(&s, 1, 100).worked_seconds), ("failed", 60));
         assert_eq!(s.leftovers("2026-12-29", 0).unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn undo_brings_back_a_finished_task_with_its_time() {
+        let mut s = store();
+        s.start(1, 0).unwrap();
+        s.complete(1, 60).unwrap();
+        s.undo_finish(1).unwrap();
+        assert!(s.running(100).unwrap().is_none());
+        assert_eq!((task(&s, 1, 100).status.as_str(), task(&s, 1, 100).worked_seconds), ("planned", 60));
+        s.start(1, 200).unwrap();
+        s.undo_finish(1).unwrap();
+        assert_eq!(task(&s, 1, 230).status, "running", "하는 중인 일은 건드리지 않는다");
+        s.fail(1, 260).unwrap();
+        s.set_fail_reason(1, "바빠서").unwrap();
+        s.undo_finish(1).unwrap();
+        assert_eq!(s.title_and_fail_reason(1).unwrap().1, None);
+        assert_eq!((task(&s, 1, 300).status.as_str(), task(&s, 1, 300).worked_seconds), ("planned", 120));
+        s.delete(1, 300).unwrap();
+        s.undo_finish(1).unwrap();
+        assert!(!s.tasks("2026-12-29", 300).unwrap().iter().any(|t| t.id == 1), "삭제한 일은 살아나지 않는다");
     }
 
     #[test]

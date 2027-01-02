@@ -137,6 +137,10 @@ label.must:has(:checked) { background: var(--must-soft); color: var(--must); fon
 label.must:has(:focus-visible) { outline: 2px solid var(--accent); }
 label.must input { position: absolute; opacity: 0; pointer-events: none; }
 
+#undo { position: fixed; left: 50%; bottom: 76px; z-index: 6; translate: -50% 0; display: flex; align-items: center; gap: 12px; max-width: calc(100% - 36px); padding: 7px 8px 7px 16px; border-radius: 12px; background: light-dark(#23272e, #e9ecf0); color: light-dark(#fff, #191c21); box-shadow: 0 8px 24px #0004; }
+#undo span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#undo button { flex: none; padding: 5px 12px; background: light-dark(#ffffff26, #0000001a); color: inherit; font-weight: 600; }
+
 /* 기록 */
 .day { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .day h1 { font-size: 19px; }

@@ -423,6 +423,18 @@ fn fail_task(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
     ask_fail_reason(app.clone(), app.state(), id)
 }
 
+#[tauri::command]
+fn undo_finish(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
+    state.store().undo_finish(id)?;
+    {
+        let mut ask = state.ask();
+        if ask.as_ref().is_some_and(|a| a.why == Why::Fail && a.id == id) {
+            *ask = None;
+        }
+    }
+    refresh(&app)
+}
+
 /// 왜 못했는지 묻는다. 기록 화면에서 나중에 적거나 고칠 때도 쓴다.
 #[tauri::command]
 fn ask_fail_reason(app: AppHandle, state: State<App>, id: i64) -> Reply<()> {
@@ -857,7 +869,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             view, add_task, update_task, delete_task, start_task, stop_task, complete_task, dismiss_alert, hide_mini,
             set_must, postpone_task, put_first, shortest_first, set_order, snooze, ask_now, carry_tasks, extend_task,
-            answer_return, resume_task, fail_task, record,
+            answer_return, resume_task, fail_task, undo_finish, record,
             answer_reason, ask_fail_reason, get_settings, save_settings, toggle_pause
         ])
         .setup(|app| {
